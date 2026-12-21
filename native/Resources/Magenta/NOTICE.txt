@@ -1,0 +1,13 @@
+Magenta RealTime 2 Small
+Google Magenta Team
+https://huggingface.co/google/magenta-realtime-2
+https://github.com/magenta/magenta-realtime
+
+The model weights, provided separately and unmodified, are licensed under
+Creative Commons Attribution 4.0 International (CC BY 4.0).
+https://creativecommons.org/licenses/by/4.0/
+The MLX streaming and MusicCoCa interfaces follow magenta-rt 3.0.0.
+Suiting uses its own local playback, conditioning and buffering code.
+
+随听按需下载 Google Magenta 团队发布的原始模型文件，未修改模型权重。
+本机使用文字描述控制纯音乐的生成。许可与出处见上方链接。

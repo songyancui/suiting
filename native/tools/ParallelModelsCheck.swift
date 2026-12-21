@@ -1,0 +1,185 @@
+// From native/, build with all production .swift files except Player.swift.
+// --live additionally connects to an already-running Flash service via read-only probes.
+// All model transfers below are mock requests in a temporary directory.
+import CryptoKit
+import Foundation
+
+/// Hold each response after its first block. Two held requests prove overlap without
+/// depending on network speed or arbitrary sleeps. Each leaf has a distinct payload.
+private final class TransferHTTP: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var requests = [String: [Int]]()
+    nonisolated(unsafe) private static var held = [String: TransferHTTP]()
+    private var tail = Data()
+    private var name: String { request.url!.lastPathComponent }
+
+    static func bytes(_ leaf: String) -> Data {
+        Data(repeating: leaf.utf8.first!, count: leaf == "shared.bin" ? 512 : 256 * 1024)
+    }
+
+    static func offsets(_ leaf: String) -> [Int] { lock.withLock { requests[leaf] ?? [] } }
+    static func waiting(_ leaf: String) -> Bool { lock.withLock { held[leaf] != nil } }
+    static func finish(_ leaf: String) {
+        let transfer = lock.withLock { held.removeValue(forKey: leaf) }!
+        transfer.client?.urlProtocol(transfer, didLoad: transfer.tail)
+        transfer.client?.urlProtocolDidFinishLoading(transfer)
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {
+        Self.lock.withLock {
+            if Self.held[name] === self { Self.held.removeValue(forKey: name) }
+        }
+    }
+
+    override func startLoading() {
+        let url = request.url!
+        precondition(url.host == "hf-mirror.com")
+        let value = request.value(forHTTPHeaderField: "Range") ?? "bytes=0-"
+        let offset = Int(value.dropFirst(6).dropLast())!
+        let body = Self.bytes(name)
+        precondition(value == "bytes=\(offset)-" && offset >= 0 && offset < body.count)
+        let firstFailure = Self.lock.withLock {
+            Self.requests[name, default: []].append(offset)
+            return name == "sft.bin" && Self.requests[name]!.count == 1
+        }
+        let status = firstFailure ? 422 : offset > 0 ? 206 : 200
+        var headers = ["Content-Length": String(firstFailure ? 0 : body.count - offset)]
+        if status == 206 { headers["Content-Range"] = "bytes \(offset)-\(body.count-1)/\(body.count)" }
+        let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        if firstFailure || name == "shared.bin" {
+            if !firstFailure { client?.urlProtocol(self, didLoad: body.dropFirst(offset)) }
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
+        let end = offset + (name == "magenta.bin" ? 32_768 : 65_536)
+        tail = body.dropFirst(end)
+        Self.lock.withLock {
+            precondition(Self.held[name] == nil)
+            Self.held[name] = self
+        }
+        client?.urlProtocol(self, didLoad: body.subdata(in: offset..<end))
+    }
+}
+
+@main @MainActor struct ParallelModelsCheck {
+    private struct Failure: Error { let line: Int }
+    static func check(_ passed: Bool, line: Int = #line) throws {
+        if !passed { throw Failure(line: line) }
+    }
+
+    static func wait(line: Int = #line, _ predicate: () -> Bool) async throws {
+        for _ in 0..<500 {
+            if predicate() { return }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        throw Failure(line: line)
+    }
+
+    static func main() async {
+        do { try await run() }
+        catch { print("ParallelModelsCheck failed", error); exit(1) }
+    }
+
+    private static func run() async throws {
+        let live = CommandLine.arguments.contains("--live")
+        let fm = FileManager.default
+        let suite = "local.suiting.parallel-" + UUID().uuidString
+        let root = fm.temporaryDirectory.appending(path: suite)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        let prefs = UserDefaults(suiteName: suite)!
+        defer { prefs.removePersistentDomain(forName: suite); try? fm.removeItem(at: root) }
+
+        func file(_ path: String) -> ModelDownload.File {
+            let data = TransferHTTP.bytes(URL(fileURLWithPath: path).lastPathComponent)
+            let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            return ModelDownload.File(path, Int64(data.count), digest)
+        }
+        func package(_ model: LocalModel) -> ModelDownload {
+            let folder = root.appending(path: model == .magenta ? "Magenta" : "Step")
+            let files = model == .magenta ? [file("models/magenta.bin")] :
+                [file("step15/vae/shared.bin"), file("step15/acestep-v15-\(model.rawValue)/\(model.rawValue).bin")]
+            return ModelDownload(root: folder, testFiles: files, transport: TransferHTTP.self, revision: model.rawValue)
+        }
+        let magenta = package(.magenta), turbo = package(.turbo), sft = package(.sft)
+        func make() -> GeneratorStore {
+            let inventory = ModelInventory(packages: [.magenta: magenta, .turbo: turbo, .sft: sft])
+            return GeneratorStore(root: root, preferences: prefs, memory: ListeningMemory(root: root),
+                                  externalPort: live ? 23765 : 0, inventory: inventory, runtimeBase: root)
+        }
+        let store = make()
+        defer { store.shutdown() }
+        await store.bootstrap()
+        try check(store.choosing && !store.gettingFiles)
+        if live { try check(store.externalReady(.flash)) }
+        else { store.skipChoice() }
+        var bundle = ModelChoice(.magenta)
+        bundle.toggle(.turbo)
+        store.choose(bundle)
+        try await wait {
+            store.progress(for: .magenta) > 0 && store.progress(for: .turbo) > 0.24 &&
+                TransferHTTP.waiting("magenta.bin") && TransferHTTP.waiting("turbo.bin")
+        }
+        try check(store.isDownloading(.magenta) && store.isDownloading(.turbo))
+        try check(store.progress(for: .magenta) < store.progress(for: .turbo))
+        try check(Set(store.pending) == [.magenta, .turbo])
+        store.download(.magenta)
+        if live {
+            store.useModel(.flash)
+            try await wait { store.connected && store.client?.model == .flash && !store.starting }
+            try check(!store.ownsService && Set(store.pending) == [.magenta, .turbo])
+            print("Flash selected while Magenta and Turbo are both receiving bytes.")
+        }
+        let selected = store.selected
+        let active = store.client
+        store.download(.sft)
+        try await wait { !store.isDownloading(.sft) && store.downloadIssue(for: .sft) != nil }
+        try check(store.downloadIssue(for: .magenta) == nil && store.downloadIssue(for: .turbo) == nil)
+        try check(store.isDownloading(.magenta) && store.isDownloading(.turbo))
+        store.resumeDownload(.sft)
+        try await wait { TransferHTTP.waiting("sft.bin") && store.progress(for: .sft) > 0.24 }
+        try check(store.downloadIssue(for: .sft) == nil && Set(store.pending) == [.magenta, .turbo, .sft])
+        try check(TransferHTTP.offsets("magenta.bin") == [0])
+        print("Three concurrent transfers. An independent HTTP 422 failure and retry did not stop the other two.")
+
+        store.pauseDownload(.turbo)
+        try await wait { !store.isDownloading(.turbo) && !TransferHTTP.waiting("turbo.bin") }
+        try check(store.isDownloading(.sft) && store.isDownloading(.magenta))
+        TransferHTTP.finish("magenta.bin")
+        try await wait { store.available(.magenta) && !store.isDownloading(.magenta) }
+        try check(store.selected == selected && store.client == active && !store.starting)
+        try check(store.isDownloading(.sft) && !store.isDownloading(.turbo))
+        try check(store.pending.contains(.turbo) && !store.pending.contains(.magenta))
+        store.pauseDownload(.sft)
+        try await wait { !store.gettingFiles && !TransferHTTP.waiting("sft.bin") }
+        try check(turbo.existingBytes() == 65_536 + 512 && sft.existingBytes() == 65_536 + 512)
+        try check(store.pending.count == 2 && store.selected == selected && store.client == active)
+        store.shutdown()
+
+        let reopened = make()
+        defer { reopened.shutdown() }
+        await reopened.bootstrap()
+        try check(!reopened.gettingFiles && Set(reopened.pending) == [.turbo, .sft])
+        try check(reopened.available(.magenta))
+        if live { try await wait { reopened.client == active && !reopened.starting } }
+        reopened.resumeDownload(.turbo)
+        try await wait { TransferHTTP.waiting("turbo.bin") && reopened.progress(for: .turbo) > 0.45 }
+        try check(!reopened.isDownloading(.sft))
+        reopened.resumeDownload(.sft)
+        try await wait { TransferHTTP.waiting("sft.bin") && reopened.progress(for: .sft) > 0.45 }
+        try check(TransferHTTP.offsets("turbo.bin") == [0, 65_536])
+        try check(TransferHTTP.offsets("sft.bin") == [0, 0, 65_536])
+        TransferHTTP.finish("sft.bin")
+        try await wait { reopened.available(.sft) && !reopened.isDownloading(.sft) }
+        try check(reopened.pending == [.turbo] && reopened.isDownloading(.turbo))
+        TransferHTTP.finish("turbo.bin")
+        try await wait { reopened.pending.isEmpty && !reopened.gettingFiles }
+        try check(reopened.inventory.installed == [.magenta, .turbo, .sft])
+        try check(TransferHTTP.offsets("shared.bin") == [0])
+        try check(reopened.selected == selected && reopened.client == active && !reopened.starting)
+        try check(!fm.fileExists(atPath: root.appending(path: "Runtime").path))
+        print("Individual pause, restart, exact HTTP ranges, shared file reuse and unchanged playback source passed.")
+    }
+}

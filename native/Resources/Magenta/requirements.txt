@@ -1,0 +1,22 @@
+# CPython 3.13, Apple Silicon. Hashes from https://pypi.org/pypi/{project}/{version}/json.
+# MLX provides separate 14+, 15+ and 26+ Metal builds. Keep both packages at 0.32.1 for the MRT2 graph.
+ai-edge-litert==2.5.0 --hash=sha256:fc5e4d4061623ca6a4295b259dd5b69fbd348bbaad7c90d68c06d31ced735968
+backports-strenum==1.3.1 --hash=sha256:cdcfe36dc897e2615dc793b7d3097f54d359918fc448754a517e6f23044ccf83
+flatbuffers==26.12.11 --hash=sha256:d66fbef33012bcb895eed8254f91ced8c3d5ef4ed6019ae3fe96195edd53e6b3
+ml-dtypes==0.7.0 --hash=sha256:1c442cebb388bbe3bcebda9e3864bdbb719a2611742fdd72687b424b5b3a4080
+mlx==0.32.1 --hash=sha256:3e9aae27df16319a8157b85e514d66e32223f204240d85376dfb2d04ac55fc4c \
+    --hash=sha256:7edebedebe3f06ce471af5cb6468a743eebdf2f83a43f8651e2de20e5a6d6e62 \
+    --hash=sha256:792fb47c5205c9a2761b9f0341bf7c4b5486ded93f4c14f55d99d0e950b1cb7a
+mlx-metal==0.32.1 --hash=sha256:3fbf7d3de783680e771818189bc734877c9b129ae91312338b5ede420cde44c9 \
+    --hash=sha256:a02d5c672f5592b29a8aeb3c793919f83eeb32ad38e0c814c09fe6e632a147d3 \
+    --hash=sha256:b23ebfeb70b34d64083beea22d3de7e0e680665306618524a2229d19bcfc98c1
+numpy==2.4.6 --hash=sha256:bf162abab1c1a736333192707cef898e735a5ca00f38f27eeedf44b39d9e85eb \
+    --hash=sha256:043191bfa8eab18c776647b62723ac9dddece59743b13f49b2016094129c2b3f \
+    --hash=sha256:d6da64deb6b8ed903e7560180a92f2d804ee1ba5eeb849ac2748b8c1aba1f6d7 \
+    --hash=sha256:68a5124b13fa6cc2086764a20005d30bc0548146f7f5322f02fce212ca14317f
+protobuf==7.37.1 --hash=sha256:e68478a816f168492354ee05fea56fd114ecf3d19014a9e8bd2afb15ecb82713 \
+    --hash=sha256:4bd055200f6efc2ce1a7bdfc73c9849092b2c12b3a3f6be4d39cc1d1c4a7331d
+safetensors==0.8.0 --hash=sha256:c80201d22cbf405b80647a60ada77bba06c8fba2da2743ba1e89cdcc39a81f25
+sentencepiece==0.2.3 --hash=sha256:80fe42d6ecd3860ee43327de31687f222af8e93f7d66e248d241cf9a0466eb73
+tqdm==4.70.2 --hash=sha256:5420da0446299e28e4ffacbf567e78f76c304202c830ce2d8333284137ec592e
+typing-extensions==4.16.0 --hash=sha256:481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8
