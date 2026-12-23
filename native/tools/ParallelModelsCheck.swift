@@ -54,7 +54,7 @@ private final class TransferHTTP: URLProtocol, @unchecked Sendable {
             client?.urlProtocolDidFinishLoading(self)
             return
         }
-        let end = offset + (name == "magenta.bin" ? 32_768 : 65_536)
+        let end = offset + (name == "flash.bin" ? 32_768 : 65_536)
         tail = body.dropFirst(end)
         Self.lock.withLock {
             precondition(Self.held[name] == nil)
@@ -98,14 +98,14 @@ private final class TransferHTTP: URLProtocol, @unchecked Sendable {
             return ModelDownload.File(path, Int64(data.count), digest)
         }
         func package(_ model: LocalModel) -> ModelDownload {
-            let folder = root.appending(path: model == .magenta ? "Magenta" : "Step")
-            let files = model == .magenta ? [file("models/magenta.bin")] :
+            let folder = root.appending(path: model == .flash ? "Flash" : "Step")
+            let files = model == .flash ? [file("models/flash.bin")] :
                 [file("step15/vae/shared.bin"), file("step15/acestep-v15-\(model.rawValue)/\(model.rawValue).bin")]
             return ModelDownload(root: folder, testFiles: files, transport: TransferHTTP.self, revision: model.rawValue)
         }
-        let magenta = package(.magenta), turbo = package(.turbo), sft = package(.sft)
+        let flash = package(.flash), turbo = package(.turbo), sft = package(.sft)
         func make() -> GeneratorStore {
-            let inventory = ModelInventory(packages: [.magenta: magenta, .turbo: turbo, .sft: sft])
+            let inventory = ModelInventory(packages: [.flash: flash, .turbo: turbo, .sft: sft])
             return GeneratorStore(root: root, preferences: prefs, memory: ListeningMemory(root: root),
                                   externalPort: live ? 23765 : 0, inventory: inventory, runtimeBase: root)
         }
@@ -114,44 +114,51 @@ private final class TransferHTTP: URLProtocol, @unchecked Sendable {
         await store.bootstrap()
         try check(store.choosing && !store.gettingFiles)
         if live { try check(store.externalReady(.flash)) }
-        else { store.skipChoice() }
-        var bundle = ModelChoice(.magenta)
-        bundle.toggle(.turbo)
-        store.choose(bundle)
+        store.skipChoice()
+        var bundle = ModelChoice(.turbo)
+        if !live { bundle.toggle(.flash) }
+        try check(store.choose(bundle))
         try await wait {
-            store.progress(for: .magenta) > 0 && store.progress(for: .turbo) > 0.24 &&
-                TransferHTTP.waiting("magenta.bin") && TransferHTTP.waiting("turbo.bin")
+            store.progress(for: .turbo) > 0.24 && TransferHTTP.waiting("turbo.bin") &&
+                (live || (store.progress(for: .flash) > 0 && TransferHTTP.waiting("flash.bin")))
         }
-        try check(store.isDownloading(.magenta) && store.isDownloading(.turbo))
-        try check(store.progress(for: .magenta) < store.progress(for: .turbo))
-        try check(Set(store.pending) == [.magenta, .turbo])
-        store.download(.magenta)
+        if !live {
+            try check(store.isDownloading(.flash) && store.progress(for: .flash) < store.progress(for: .turbo))
+            try check(Set(store.pending) == [.flash, .turbo])
+            store.download(.flash)
+        }
+        store.download(.sft)
+        try await wait { !store.isDownloading(.sft) && store.downloadIssue(for: .sft) != nil }
+        try check(store.downloadIssue(for: .flash) == nil && store.downloadIssue(for: .turbo) == nil)
+        try check(store.isDownloading(.turbo) && (live || store.isDownloading(.flash)))
+        store.resumeDownload(.sft)
+        try await wait { TransferHTTP.waiting("sft.bin") && store.progress(for: .sft) > 0.24 }
+        try check(store.downloadIssue(for: .sft) == nil)
         if live {
             store.useModel(.flash)
             try await wait { store.connected && store.client?.model == .flash && !store.starting }
-            try check(!store.ownsService && Set(store.pending) == [.magenta, .turbo])
-            print("Flash selected while Magenta and Turbo are both receiving bytes.")
+            try check(!store.ownsService && Set(store.pending) == [.turbo, .sft])
+            try check(TransferHTTP.offsets("flash.bin").isEmpty)
+            print("Flash selected while Turbo and SFT both receive bytes.")
+        } else {
+            try check(Set(store.pending) == [.flash, .turbo, .sft])
+            try check(TransferHTTP.offsets("flash.bin") == [0])
+            print("Three concurrent transfers. An independent HTTP 422 failure and retry did not stop the other two.")
         }
         let selected = store.selected
         let active = store.client
-        store.download(.sft)
-        try await wait { !store.isDownloading(.sft) && store.downloadIssue(for: .sft) != nil }
-        try check(store.downloadIssue(for: .magenta) == nil && store.downloadIssue(for: .turbo) == nil)
-        try check(store.isDownloading(.magenta) && store.isDownloading(.turbo))
-        store.resumeDownload(.sft)
-        try await wait { TransferHTTP.waiting("sft.bin") && store.progress(for: .sft) > 0.24 }
-        try check(store.downloadIssue(for: .sft) == nil && Set(store.pending) == [.magenta, .turbo, .sft])
-        try check(TransferHTTP.offsets("magenta.bin") == [0])
-        print("Three concurrent transfers. An independent HTTP 422 failure and retry did not stop the other two.")
 
         store.pauseDownload(.turbo)
         try await wait { !store.isDownloading(.turbo) && !TransferHTTP.waiting("turbo.bin") }
-        try check(store.isDownloading(.sft) && store.isDownloading(.magenta))
-        TransferHTTP.finish("magenta.bin")
-        try await wait { store.available(.magenta) && !store.isDownloading(.magenta) }
+        try check(store.isDownloading(.sft))
+        if !live {
+            try check(store.isDownloading(.flash))
+            TransferHTTP.finish("flash.bin")
+            try await wait { store.available(.flash) && !store.isDownloading(.flash) }
+        }
         try check(store.selected == selected && store.client == active && !store.starting)
         try check(store.isDownloading(.sft) && !store.isDownloading(.turbo))
-        try check(store.pending.contains(.turbo) && !store.pending.contains(.magenta))
+        try check(store.pending.contains(.turbo) && !store.pending.contains(.flash))
         store.pauseDownload(.sft)
         try await wait { !store.gettingFiles && !TransferHTTP.waiting("sft.bin") }
         try check(turbo.existingBytes() == 65_536 + 512 && sft.existingBytes() == 65_536 + 512)
@@ -162,7 +169,7 @@ private final class TransferHTTP: URLProtocol, @unchecked Sendable {
         defer { reopened.shutdown() }
         await reopened.bootstrap()
         try check(!reopened.gettingFiles && Set(reopened.pending) == [.turbo, .sft])
-        try check(reopened.available(.magenta))
+        try check(reopened.available(.flash))
         if live { try await wait { reopened.client == active && !reopened.starting } }
         reopened.resumeDownload(.turbo)
         try await wait { TransferHTTP.waiting("turbo.bin") && reopened.progress(for: .turbo) > 0.45 }
@@ -176,7 +183,7 @@ private final class TransferHTTP: URLProtocol, @unchecked Sendable {
         try check(reopened.pending == [.turbo] && reopened.isDownloading(.turbo))
         TransferHTTP.finish("turbo.bin")
         try await wait { reopened.pending.isEmpty && !reopened.gettingFiles }
-        try check(reopened.inventory.installed == [.magenta, .turbo, .sft])
+        try check(reopened.inventory.installed == (live ? [.turbo, .sft] : [.flash, .turbo, .sft]))
         try check(TransferHTTP.offsets("shared.bin") == [0])
         try check(reopened.selected == selected && reopened.client == active && !reopened.starting)
         try check(!fm.fileExists(atPath: root.appending(path: "Runtime").path))

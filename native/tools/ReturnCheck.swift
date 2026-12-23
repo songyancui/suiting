@@ -1,4 +1,4 @@
-// swiftc -O native/{Deck,MagentaAssets,MagentaSession,MagentaLive,MagentaPrompt,MagentaRuntime,Direction,FavoriteLibrary,FlashPrompt,FlashShelf,ListeningMemory,MusicPreview,MusicTraits,SunoSession,SunoFiles,RecentLibrary,SunoAuth,SunoClient,FlashClient,GeneratorStore,ModelDownload,LocalModels,StepAssets,ACERuntime,tools/ReturnCheck}.swift -o /tmp/ReturnCheck
+// swiftc -O native/{Deck,Direction,FavoriteLibrary,FlashPrompt,FlashShelf,ListeningMemory,MusicPreview,MusicTraits,SunoSession,SunoFiles,RecentLibrary,SunoAuth,SunoClient,FlashClient,GeneratorStore,ModelDownload,LocalModels,StepAssets,ACERuntime,tools/ReturnCheck}.swift -o /tmp/ReturnCheck
 import Foundation
 
 @main @MainActor struct ReturnCheck {

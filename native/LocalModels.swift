@@ -3,7 +3,9 @@ import Foundation
 extension LocalModel {
     var repository: URL {
         switch self {
+        #if SUITING_MAGENTA
         case .magenta: MagentaAssets.repository
+        #endif
         case .flash: URL(string: ModelDownload.repository)!
         case .turbo: URL(string: "https://hf-mirror.com/ACE-Music/Ace-Step1.5")!
         case .sft: URL(string: "https://hf-mirror.com/ACE-Music/acestep-v15-sft")!
@@ -12,8 +14,10 @@ extension LocalModel {
 
     var description: String {
         switch self {
-        case .magenta: "纯音乐，推荐用于 LIVE"
-        case .flash: "人声与器乐，适合日常听"
+        #if SUITING_MAGENTA
+        case .magenta: "纯音乐，LIVE 可实时调整"
+        #endif
+        case .flash: "人声与器乐，按首生成"
         case .turbo: "8 步生成，速度优先"
         case .sft: "50 步生成，适合提前备曲"
         }
@@ -21,7 +25,9 @@ extension LocalModel {
 
     func package(at folder: URL) -> ModelDownload {
         switch self {
+        #if SUITING_MAGENTA
         case .magenta: ModelDownload(root: folder, files: MagentaAssets.files, revision: MagentaAssets.revision)
+        #endif
         case .flash: ModelDownload(root: folder)
         case .turbo: ModelDownload(root: folder, files: StepAssets.files, revision: StepAssets.revision)
         case .sft: ModelDownload(root: folder, files: StepAssets.sftFiles, revision: StepAssets.sftRevision)
@@ -62,10 +68,12 @@ struct ModelInventory {
     private var remaining: [LocalModel: [URL: Int64]] = [:]
     private var partial = Set<LocalModel>()
 
-    init(flashFolder: URL, stepFolder: URL, magentaFolder: URL? = nil) {
+    init(flashFolder: URL, stepFolder: URL) {
         self.init(packages: Dictionary(uniqueKeysWithValues: LocalModel.allCases.map { model in
             let folder = switch model {
-            case .magenta: magentaFolder ?? stepFolder.deletingLastPathComponent().appending(path: MagentaAssets.directoryName)
+            #if SUITING_MAGENTA
+            case .magenta: stepFolder.deletingLastPathComponent().appending(path: MagentaAssets.directoryName)
+            #endif
             case .flash: flashFolder
             case .turbo, .sft: stepFolder
             }
@@ -92,7 +100,7 @@ struct ModelInventory {
                 let saved = stock[file.name] ?? 0
                 missing[package.root.appendingPathComponent(file.name)] = file.size - saved
                 // Common files alone do not indicate a paused second download.
-                if saved > 0 && (model == .flash || model == .magenta || file.name.hasPrefix("step15/acestep-v15-\(model.rawValue)/")) {
+                if saved > 0 && ((model != .turbo && model != .sft) || file.name.hasPrefix("step15/acestep-v15-\(model.rawValue)/")) {
                     partial.insert(model)
                 }
             }

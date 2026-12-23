@@ -1,3 +1,4 @@
+#if SUITING_MAGENTA
 import Foundation
 
 /// Google Magenta RealTime 2 Small (CC BY 4.0), MLX text-conditioned generation.
@@ -26,3 +27,4 @@ enum MagentaAssets {
              "e1222e3418cbe8cc2623939571bae8e9ab6f0d511404b0d83da69f4e6e11b272"),
     ]
 }
+#endif

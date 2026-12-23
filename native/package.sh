@@ -9,7 +9,7 @@ app="$work/随听.app"
 output="${SUITING_ARCHIVE:-../随听-${version}-AppleSilicon.zip}"
 if [[ -e "$output" || -L "$output" ]]; then echo '压缩包已存在，请通过 SUITING_ARCHIVE 指定新位置。' >&2; exit 1; fi
 SUITING_SILENT_TEST=0 SUITING_APP="$app" bash build.sh
-if [[ -n "$(find "$app" \( -name Models -o -name Runtime -o -iname '*.safetensors' -o -iname '*.gguf' -o -iname '*.pt' -o -iname '*.bin' -o -iname '*.mlxfn' -o -iname '*.tflite' -o -iname '*.model' -o -iname '*.whl' -o -name '*.part' \) -print -quit)" ]]; then
+if [[ -n "$(find "$app" \( -iname Magenta -o -iname worker.py -o -name Models -o -name Runtime -o -iname '*.safetensors' -o -iname '*.gguf' -o -iname '*.pt' -o -iname '*.bin' -o -iname '*.mlxfn' -o -iname '*.tflite' -o -iname '*.model' -o -iname '*.whl' -o -name '*.part' \) -print -quit)" ]]; then
     echo '安装包包含模型或推理环境。' >&2
     exit 1
 fi

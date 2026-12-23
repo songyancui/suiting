@@ -1,4 +1,4 @@
-// swiftc -O native/{Deck,MagentaAssets,MagentaSession,MagentaLive,MagentaPrompt,ModelDownload,FlashShelf,FlashPrompt,Direction,MusicPreview,MusicTraits,ListeningMemory,FavoriteLibrary,RecentLibrary,SunoAuth,SunoClient,SunoSession,SunoFiles,tools/LiveCheck}.swift -o /tmp/LiveCheck
+// swiftc -O native/{Deck,ModelDownload,FlashShelf,FlashPrompt,Direction,MusicPreview,MusicTraits,ListeningMemory,FavoriteLibrary,RecentLibrary,SunoAuth,SunoClient,SunoSession,SunoFiles,tools/LiveCheck}.swift -o /tmp/LiveCheck
 // Drive the production queue and AVAudioPlayers with silent PCM and an isolated producer.
 import AVFoundation
 import Combine
@@ -9,7 +9,6 @@ import Combine
     var useFlashOnOpen = true
     lazy var suno = SunoSession(downloadFolder: memory.recentRoot.appending(path: "TestSongs"))
     init(root: URL) { memory = ListeningMemory(root: root) }
-    @Published var magenta: MagentaSession?
     @Published var client: FlashClient? = FlashClient()
     @Published var flashSelected = true
     @Published var selected = 0
@@ -33,6 +32,8 @@ struct FlashClient: Equatable {
     @MainActor static var duration = 1200
     @MainActor static var failOnce = false
     @MainActor static var active = 0
+    // When non-nil, the test controls exactly when a complete WAV arrives.
+    @MainActor static var deliveries: [Int]?
 
     static func silent(_ milliseconds: Int) -> Data {
         let frames = milliseconds * 16
@@ -57,7 +58,17 @@ struct FlashClient: Equatable {
             Self.failOnce = false
             throw URLError(.timedOut)
         }
+        while Self.deliveries?.isEmpty == true {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try Task.checkCancellation()
         Self.completed += 1
+        if let ms = Self.deliveries?.removeFirst() {
+            // A negative duration requests a distinct recording of the same length.
+            var wav = Self.silent(abs(ms))
+            if ms < 0 { wav[44] = 1 }
+            return wav
+        }
         return Self.silent(Self.duration + Self.completed)
     }
 }
@@ -74,9 +85,79 @@ struct FlashClient: Equatable {
         verify(false, line: line)
     }
 
+    @MainActor static func checkSlowProducer(_ root: URL) async throws {
+        let store = GeneratorStore(root: root)
+        let deck = Deck(shelf: FlashShelf(root: root, minimumFreeBytes: .max))
+        FlashClient.deliveries = []
+        defer { deck.close(); FlashClient.deliveries = nil }
+        let before = FlashClient.calls
+        deck.start(store, live: true, saved: [FlashClient.silent(6000)])
+        try await until { FlashClient.calls == before + 1 }
+        let first = deck.piece
+        deck.seek(0.84)
+        deck.tick()
+        try await Task.sleep(for: .milliseconds(220))
+        deck.tick()
+        verify(deck.progress > 0.85 && deck.piece == first && !deck.waiting && deck.playing)
+        try await until { deck.buffering }
+        verify(deck.playbackRequested && !deck.playing && !deck.hasOutput && deck.progress == 1)
+        verify(deck.gapCount == 1 && deck.fallbackCount == 0 && !deck.canPrepareAhead)
+        for _ in 0..<8 { deck.tick(); deck.advance(); deck.seek(0.3) }
+        verify(deck.gapCount == 1 && deck.history == [first] && FlashClient.calls == before + 1)
+        // Neither the finished song nor the same 3 s recording twice counts.
+        FlashClient.deliveries = [6000, 3000, 3000]
+        try await until { deck.bufferedSeconds == 3 && FlashClient.calls >= before + 4 }
+        verify(deck.buffering && !deck.playing && deck.history == [first])
+        FlashClient.deliveries = [1000]
+        try await until { deck.bufferedSeconds == 4 }
+        verify(deck.buffering && !deck.hasOutput)
+        FlashClient.deliveries = [-1000]
+        try await until { deck.playing && deck.hasOutput && deck.piece != first }
+        verify(!deck.waiting && !deck.repeating && deck.bufferedSeconds == 2)
+        try await until { FlashClient.active == 1 && FlashClient.calls == before + 6 }
+        deck.advance()
+        deck.advance()
+        deck.advance()
+        verify(deck.buffering && deck.bufferedSeconds == 0)
+        let attempts = FlashClient.calls
+        FlashClient.deliveries = [4999]
+        try await until { FlashClient.calls == attempts + 1 }
+        verify(deck.buffering && deck.bufferedSeconds == 4 && !deck.playing)
+        deck.toggle()
+        FlashClient.deliveries = [5500]
+        try await until { deck.bufferedSeconds == 10 }
+        verify(!deck.playbackRequested && !deck.hasOutput && !deck.playing)
+        deck.toggle()
+        verify(deck.hasOutput && deck.playing && !deck.buffering)
+        deck.advance()
+        deck.advance()
+        verify(deck.buffering && !deck.hasOutput)
+        FlashClient.deliveries = [2400]
+        try await until { deck.bufferedSeconds == 2 }
+        deck.setLive(false)
+        verify(deck.hasOutput && deck.playing && !deck.waiting && !deck.repeating)
+        deck.advance()
+        verify(deck.waiting)
+        deck.setLive(true)
+        verify(deck.buffering && !deck.hasOutput)
+        FlashClient.deliveries = [5700]
+        try await until { deck.hasOutput && deck.playing && !deck.waiting }
+        deck.advance()
+        verify(deck.buffering && !deck.hasOutput)
+        deck.replay(first)
+        verify(deck.playing && !deck.waiting && deck.piece == first)
+        deck.advance()
+        verify(deck.buffering)
+        deck.close()
+        try await until { FlashClient.active == 0 }
+        verify(!deck.waiting && !deck.hasOutput && !deck.generating)
+        print("PASS real end, one producer, distinct 5 s supply, 4.999 s hold, manual pause, LIVE exit, replay and close")
+    }
+
     @MainActor static func main() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
+        try await checkSlowProducer(root.appending(path: "underflow"))
         let store = GeneratorStore(root: root)
         let deck = Deck(shelf: FlashShelf(root: root, minimumFreeBytes: .max))
         deck.toggle()
@@ -86,6 +167,7 @@ struct FlashClient: Equatable {
         deck.setLive(true)
         try await until { deck.buffered == 5 && !deck.generating }
         let total = FlashClient.calls
+        let completed = FlashClient.completed
         try await Task.sleep(for: .milliseconds(120))
         verify(FlashClient.calls == total && !deck.playing)
         let next = deck.nextPiece
@@ -93,7 +175,7 @@ struct FlashClient: Equatable {
         try await until { FlashClient.active == 1 && FlashClient.calls >= total + 3 }
         verify(deck.buffered == 5 && deck.nextPiece == next)
         FlashClient.delay = 8000
-        try await until { FlashClient.completed > total + 2 }
+        try await until { FlashClient.completed > completed + 2 }
         try await until { FlashClient.active == 1 }
         let busy = FlashClient.calls
         let available = deck.buffered + deck.backupCount
@@ -106,11 +188,10 @@ struct FlashClient: Equatable {
             verify(!deck.repeating && heard.insert(deck.piece.id).inserted)
         }
         verify(deck.buffered == 0 && deck.backupCount == 0 && deck.fallbackCount == 0)
-        let skipped = Set(deck.history.prefix(5).map(\.id))
         deck.advance()
-        verify(deck.repeating && !skipped.contains(deck.piece.id) && FlashClient.calls == busy)
-        verify(deck.fallbackCount == 1 && deck.gapCount == 0)
-        print("Continuous production, pause, bounded prefetch,", available, "distinct skips, cooldown and fallback passed")
+        verify(deck.buffering && !deck.playing && !deck.repeating && FlashClient.calls == busy)
+        verify(deck.fallbackCount == 0 && deck.gapCount == 0)
+        print("Continuous production, pause, bounded prefetch,", available, "distinct skips and wait passed")
         let now = deck.piece
         let wanted = Direction().adjustFlash("舒缓一些，多些钢琴")
         deck.update(wanted)
@@ -119,7 +200,7 @@ struct FlashClient: Equatable {
         let owned = FlashClient.calls
         deck.seek(0.85)
         deck.tick()
-        verify(deck.piece != now && deck.repeating && !deck.waiting && deck.pendingChange)
+        verify(deck.piece == now && !deck.repeating && deck.buffering && deck.pendingChange)
         verify(FlashClient.calls == owned)
         deck.setRecording(true)
         deck.setRecording(false)
@@ -129,8 +210,10 @@ struct FlashClient: Equatable {
         try await until { !deck.generating && store.generationError != nil }
         store.client = FlashClient()
         try await until { deck.buffered == 5 }
-        deck.advance()
-        verify(deck.piece.direction == wanted && !deck.repeating && !deck.playing)
+        verify(deck.buffering && !deck.playbackRequested && !deck.playing)
+        deck.toggle()
+        verify(deck.piece.direction == wanted && !deck.repeating && deck.playing)
+        deck.toggle()
         deck.setLive(false)
         verify(deck.buffered == 1)
         store.client = nil
@@ -148,10 +231,10 @@ struct FlashClient: Equatable {
         deck.advance()
         verify(store.generationError?.contains("磁盘") == true)
         for _ in 0..<7 { deck.advance() }
-        verify(deck.repeating && !deck.waiting)
+        verify(!deck.repeating && deck.buffering && !deck.playbackRequested)
         store.freeBytes = 4_000_000_000
         store.retryID += 1
-        try await until { deck.ready }
+        try await until { deck.buffered == 5 && !deck.generating }
         print("Timed automatic retry, disk protection and recovery passed")
         deck.toggle()
         FlashClient.delay = 8000

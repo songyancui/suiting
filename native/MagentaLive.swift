@@ -1,3 +1,4 @@
+#if SUITING_MAGENTA
 import AVFoundation
 
 /// One continuous audio timeline. Every minute gets its own title and recording,
@@ -151,3 +152,4 @@ import AVFoundation
         fill()
     }
 }
+#endif

@@ -21,19 +21,24 @@ import Foundation
         let flash = base.appending(path: "Flash"), step = base.appending(path: "Step")
         let stock = ModelInventory(flashFolder: flash, stepFolder: step)
         precondition(stock.installed.isEmpty)
+        #if SUITING_MAGENTA
         let magenta = stock.packages[.magenta]!
         precondition(magenta.root.path == base.appending(path: MagentaAssets.directoryName).path)
         precondition(magenta.files.count == 6 && magenta.files.allSatisfy {
             $0.url.path == "/google/magenta-realtime-2/resolve/\(MagentaAssets.revision)/\($0.name)"
         })
         precondition(stock.bytes(for: [.magenta]) == 1_041_454_204)
+        #else
+        precondition(LocalModel.allCases == [.flash, .turbo, .sft])
+        precondition(LocalModel(rawValue: "magenta") == nil)
+        precondition(Set(stock.packages.keys) == [.flash, .turbo, .sft])
+        #endif
         precondition(stock.bytes(for: [.flash]) == 10_867_225_957)
         precondition(stock.bytes(for: [.turbo]) == 7_709_266_720)
         precondition(stock.bytes(for: [.sft]) == 7_709_266_692)
         precondition(stock.bytes(for: [.sft, .turbo]) == 12_500_935_479)
-        precondition(stock.bytes(for: LocalModel.allCases) == 24_409_615_640)
-        precondition(!fm.fileExists(atPath: step.path) && !fm.fileExists(atPath: flash.path) &&
-                     !fm.fileExists(atPath: magenta.root.path))
+        precondition(stock.bytes(for: [.flash, .turbo, .sft]) == 23_368_161_436)
+        precondition(!fm.fileExists(atPath: step.path) && !fm.fileExists(atPath: flash.path))
         for model in LocalModel.allCases {
             let files = stock.packages[model]!.files
             precondition(files.allSatisfy { $0.valid && !$0.name.hasSuffix(".py") })
@@ -44,11 +49,10 @@ import Foundation
                 fields[String(options[i].dropFirst(2))] = options[i + 1]
             }
             let identified = try LocalModel.identify(JSONEncoder().encode(fields))
-            if model == .magenta {
-                precondition(options.isEmpty && identified == nil)
-            } else {
-                precondition(identified == model)
-            }
+            #if SUITING_MAGENTA
+            if model == .magenta { precondition(options.isEmpty && identified == nil); continue }
+            #endif
+            precondition(identified == model)
         }
         let incompatible = try LocalModel.identify(Data(#"{"model":"ace-step-1.5","step-dit":"xl-turbo","step-lm":"4B"}"#.utf8))
         precondition(incompatible == nil)
@@ -65,9 +69,9 @@ import Foundation
         precondition(pick.ordered == [.turbo,.sft])
         pick.toggle(.turbo)
         precondition(pick.primary == .sft && pick.ordered == [.sft])
-        pick.prefer(.magenta)
-        precondition(pick.ordered == [.magenta, .sft])
-        pick.toggle(.magenta)
+        pick.prefer(.flash)
+        precondition(pick.ordered == [.flash, .sft])
+        pick.toggle(.flash)
         precondition(pick.primary == .sft && pick.ordered == [.sft])
 
         func make(_ port: Int = 0, inventory: ModelInventory? = nil) -> GeneratorStore {
@@ -76,7 +80,11 @@ import Foundation
         }
         let first = make()
         await first.bootstrap()
-        precondition(first.choosing && first.selected == .magenta && !first.connected && !first.gettingFiles)
+        precondition(first.choosing && first.selected == .flash && !first.connected && !first.gettingFiles)
+        precondition(!first.starting && first.pending.isEmpty && LocalModel.allCases.first == .flash)
+        precondition(ModelChoice(first.selected).ordered == [.flash])
+        precondition(first.downloadSize([first.selected]) == 10_867_225_957)
+        precondition(prefs.object(forKey: "localModel") == nil)
         first.skipChoice()
         precondition(!first.choosing && !first.useFlashOnOpen)
         first.shutdown()
@@ -85,14 +93,62 @@ import Foundation
         precondition(!again.choosing && !again.connected && !again.starting && !again.gettingFiles)
         precondition(!fm.fileExists(atPath: flash.path))
         again.shutdown()
+        // An upgrade must respect the saved choice, including a disabled model and LIVE mode.
+        for model in LocalModel.allCases {
+            prefs.set(model.rawValue, forKey: "localModel")
+            prefs.set(model == .sft, forKey: "livePlayback")
+            let saved = make()
+            await saved.bootstrap()
+            precondition(saved.selected == model && !saved.choosing && !saved.connected)
+            precondition(!saved.starting && !saved.gettingFiles && !saved.useFlashOnOpen)
+            precondition(prefs.bool(forKey: "livePlayback") == (model == .sft))
+            saved.shutdown()
+        }
+        prefs.set("missing-model", forKey: "localModel")
+        let fallback = make()
+        precondition(fallback.selected == .flash && !fallback.gettingFiles && !fallback.starting)
+        fallback.shutdown()
+        prefs.removeObject(forKey: "localModel")
+        prefs.set(true, forKey: "useLocalFlash")
+        let legacy = make()
+        precondition(legacy.selected == .flash && legacy.useFlashOnOpen)
+        legacy.shutdown()
+        prefs.set(false, forKey: "useLocalFlash")
+        print("Flash first-run selection, explicit overrides, opt-out and legacy preferences passed.")
         prefs.set("turbo", forKey: "localModel")
-        prefs.set(["sft","flash","magenta"], forKey: "pendingLocalModels")
+        prefs.set(["sft","flash","sft"], forKey: "pendingLocalModels")
         let resumed = make()
         await resumed.bootstrap()
-        precondition(resumed.selected == .turbo && resumed.pending == [.sft,.flash,.magenta] && !resumed.gettingFiles)
+        precondition(resumed.selected == .turbo && resumed.pending == [.sft,.flash] && !resumed.gettingFiles)
         resumed.shutdown()
         print("First-launch, opt-out, multiple selection, primary and paused queue persistence passed.")
 
+        #if !SUITING_MAGENTA
+        let oldFolder = base.appending(path: "Magenta-RT-2-Small")
+        try fm.createDirectory(at: oldFolder, withIntermediateDirectories: true)
+        let sentinel = oldFolder.appending(path: "keep.part")
+        let bytes = Data([1, 2, 3])
+        try bytes.write(to: sentinel)
+        prefs.set("magenta", forKey: "localModel")
+        prefs.set(true, forKey: "livePlayback")
+        prefs.set(true, forKey: "useLocalFlash")
+        prefs.set(["magenta", "turbo", "magenta", "sft", "turbo"], forKey: "pendingLocalModels")
+        let upgrade = make()
+        await upgrade.bootstrap()
+        precondition(upgrade.selected == .flash && upgrade.choosing && upgrade.needsReplacement)
+        precondition(!upgrade.connected && !upgrade.starting && !upgrade.gettingFiles && upgrade.pending == [.turbo,.sft])
+        precondition(prefs.string(forKey: "localModel") == "magenta" && prefs.bool(forKey: "livePlayback"))
+        upgrade.skipChoice()
+        upgrade.shutdown()
+        let optedOut = make()
+        await optedOut.bootstrap()
+        precondition(!optedOut.choosing && !optedOut.needsReplacement && !optedOut.gettingFiles && !optedOut.connected)
+        precondition(optedOut.pending == [.turbo,.sft] && !prefs.bool(forKey: "useLocalFlash"))
+        let saved = try Data(contentsOf: sentinel)
+        precondition(saved == bytes)
+        optedOut.shutdown()
+        print("Retired selection requests consent once, keeps files, LIVE preference and paused ACE queue.")
+        #else
         if CommandLine.arguments.contains("--magenta-live") {
             let tokenizer = magenta.files.first { $0.name == "resources/musiccoca/spm.model" }!
             precondition(tokenizer.size == 517_448)
@@ -116,6 +172,8 @@ import Foundation
             precondition(tiny.isInstalled() && !magenta.isInstalled())
             print("Magenta tokenizer transfer, resume, SHA-256 and independent stamp verified.")
         }
+
+        #endif
 
         if CommandLine.arguments.contains("--live") {
             // Pick metadata only. Neither package is capable of starting an inference process.

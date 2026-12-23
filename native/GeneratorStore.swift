@@ -12,7 +12,9 @@ import Foundation
     private var sunoObserver: AnyCancellable?
     private let preferences: UserDefaults
     @Published private(set) var client: FlashClient?
+    #if SUITING_MAGENTA
     @Published private(set) var magenta: MagentaSession?
+    #endif
     @Published private(set) var preparingRuntime = ""
     @Published private(set) var external: FlashStatus?
     @Published private(set) var inventory: ModelInventory
@@ -52,8 +54,13 @@ import Foundation
     private let externalPort: Int
     private let runtimeBase: URL
     var useFlashOnOpen: Bool { autoUse || needsChoice || !pending.isEmpty }
-    var needsChoice: Bool { !preferences.bool(forKey: "localModelChosen") }
+    private(set) var needsReplacement = false
+    var needsChoice: Bool { needsReplacement || !preferences.bool(forKey: "localModelChosen") }
+    #if SUITING_MAGENTA
     var connected: Bool { client != nil || magenta != nil }
+    #else
+    var connected: Bool { client != nil }
+    #endif
     var gettingFiles: Bool { !downloads.isEmpty }
     var activeDownloads: [LocalModel] { LocalModel.allCases.filter(isDownloading) }
     func isDownloading(_ model: LocalModel) -> Bool { downloads[model] != nil }
@@ -81,10 +88,14 @@ import Foundation
                                         stepFolder: (root ?? models).appending(path: "ACE-Step-1.5"))
         self.preferences = preferences
         self.externalPort = externalPort
-        // Older installs could use Flash before the model picker existed.
-        selected = preferences.string(forKey: "localModel").flatMap(LocalModel.init)
-            ?? (preferences.bool(forKey: "useLocalFlash") ? .flash : .magenta)
-        self.autoUse = preferences.bool(forKey: "localModelChosen") && preferences.bool(forKey: "useLocalFlash")
+        // Preselect Flash on first launch. Only a confirmed choice may start a model.
+        let savedID = preferences.string(forKey: "localModel")
+        let saved = savedID.flatMap(LocalModel.init)
+        let resume = preferences.bool(forKey: "localModelChosen") && preferences.bool(forKey: "useLocalFlash")
+        // A missing ID is a legacy Flash install. An unavailable ID needs fresh consent.
+        selected = saved ?? .flash
+        needsReplacement = resume && savedID != nil && saved == nil
+        autoUse = resume && !needsReplacement
         for key in preferences.stringArray(forKey: "pendingLocalModels") ?? [] {
             if let model = LocalModel(rawValue: key), !pending.contains(model), !self.inventory.installed.contains(model) {
                 pending.append(model)
@@ -132,6 +143,7 @@ import Foundation
 
     func skipChoice() {
         guard choosing else { return }
+        needsReplacement = false
         preferences.set(true, forKey: "localModelChosen")
         choosing = false
         disable()
@@ -152,6 +164,11 @@ import Foundation
         let startNow = missing([primary]).isEmpty
         if startNow && suno.active { return false }
         guard enqueue(choice.ordered) else { return false }
+        if needsReplacement {
+            // A relaunch during download must not inherit the old auto-start permission.
+            preferences.set(false, forKey: "useLocalFlash")
+            needsReplacement = false
+        }
         preferences.set(true, forKey: "localModelChosen")
         choosing = false
         if startNow {
@@ -284,7 +301,11 @@ import Foundation
         let probe = try? await candidate.probe()
         guard ticket == epoch, !Task.isCancelled else { return }
         external = probe
+        #if SUITING_MAGENTA
         guard autoUse, selected != .magenta else { return }
+        #else
+        guard autoUse else { return }
+        #endif
         let active = ownsService ? client : candidate
         guard let active else { return }
         let state: FlashStatus?
@@ -306,7 +327,9 @@ import Foundation
     private func enable(_ model: LocalModel) {
         guard !suno.active, !starting || selected != model else { return }
         firstUse = nil
+        #if SUITING_MAGENTA
         if model == .magenta, magenta?.isRunning == true { return }
+        #endif
         if client?.model == model && connected && (ownsService || externalReady(model)) { return }
         epoch += 1
         let ticket = epoch
@@ -335,6 +358,7 @@ import Foundation
                     if !self.connected { self.flashSelected = false }
                 }
             }
+            #if SUITING_MAGENTA
             if model == .magenta {
                 do {
                     try await self.startMagenta(ticket: ticket)
@@ -345,6 +369,7 @@ import Foundation
                 }
                 return
             }
+            #endif
             let local = FlashClient(port: self.externalPort, model: model)
             let known = try? await local.probe()
             guard !Task.isCancelled, ticket == self.epoch else { return }
@@ -371,6 +396,7 @@ import Foundation
         let message: String
         var errorDescription: String? { message }
     }
+    #if SUITING_MAGENTA
     private func startMagenta(ticket: Int) async throws {
         guard let package = inventory.packages[.magenta], package.isInstalled() else {
             throw StartFailure(message: "请先下载 Magenta 模型。")
@@ -408,6 +434,7 @@ import Foundation
         ownsService = true
         magenta = session
     }
+    #endif
 
     private func launch(executable: URL, model: LocalModel, root: URL, ticket: Int) async throws {
         guard service == nil else { throw StartFailure(message: "模型正在重新连接。") }
@@ -467,8 +494,10 @@ import Foundation
     }
 
     private func endChild() {
+        #if SUITING_MAGENTA
         magenta?.stop()
         magenta = nil
+        #endif
         if let service, service.isRunning { service.interrupt() }
         service = nil
         ownsService = false

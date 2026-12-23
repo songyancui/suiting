@@ -7,7 +7,9 @@ private enum SettingsPane {
 private extension LocalModel {
     var symbol: String {
         switch self {
+        #if SUITING_MAGENTA
         case .magenta: "infinity"
+        #endif
         case .flash: "waveform"
         case .turbo: "bolt"
         case .sft: "slider.horizontal.3"
@@ -51,7 +53,11 @@ struct GeneratorSettings: View {
     private var paper: Color { dark ? Color(white: 0.13) : Color(red: 1, green: 0.996, blue: 0.984) }
     private var pine: Color { dark ? Color(red: 0.57, green: 0.85, blue: 0.73) : Color(red: 0.125, green: 0.42, blue: 0.35) }
     private var logURL: URL {
+        #if SUITING_MAGENTA
         GeneratorStore.base.appending(path: engine.selected == .magenta ? "Runtime/magenta.log" : "Runtime/service.log")
+        #else
+        GeneratorStore.base.appending(path: "Runtime/service.log")
+        #endif
     }
 
     var body: some View {
@@ -137,10 +143,12 @@ struct GeneratorSettings: View {
             ForEach(LocalModel.allCases) { model in
                 Menu(model.name) {
                     Link("模型说明与许可 ↗", destination: model.repository)
+                    #if SUITING_MAGENTA
                     if model == .magenta,
                        let notice = Bundle.main.url(forResource: "NOTICE", withExtension: "txt", subdirectory: "Magenta") {
                         Button("署名与许可", systemImage: "doc.plaintext") { NSWorkspace.shared.open(notice) }
                     }
+                    #endif
                     if let folder = engine.modelFolder(model) {
                         Button("在访达中显示", systemImage: "folder") {
                             NSWorkspace.shared.activateFileViewerSelecting([folder])
@@ -200,7 +208,7 @@ struct GeneratorSettings: View {
                 .foregroundStyle(running && !dark ? .white : pine)
                 .frame(width: 32, height: 32)
                 .background(pine.opacity(running ? (dark ? 0.2 : 1) : 0.085), in: RoundedRectangle(cornerRadius: 9))
-                .help(model == .magenta ? "LIVE 边播放边生成纯音乐，随时添加养料调整风格" : model.description)
+                .help(model.description)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {

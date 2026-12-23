@@ -5,7 +5,9 @@ import Combine
 @MainActor final class Deck: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published private(set) var piece = Piece(id: 0, direction: Direction())
     @Published private(set) var direction = Direction()
-    @Published private(set) var playing = true
+    // An empty LIVE queue suspends sound without cancelling the listener's intent.
+    @Published private(set) var playbackRequested = true
+    var playing: Bool { playbackRequested && !buffering }
     @Published private(set) var live = false
     @Published private(set) var history: [Piece] = []
     @Published private(set) var favorites: [Piece] = []
@@ -76,10 +78,12 @@ import Combine
     private var engine: GeneratorStore?
     private var subscriptions: Set<AnyCancellable> = []
     private var server: FlashClient?
+    #if SUITING_MAGENTA
     private var magenta: MagentaSession?
     private var stream: MagentaLive?
     private var streamPCM = Data()
     private var streamTraits: Set<MusicTrait> = []
+    #endif
     private var replayBeforeStream = false
     @Published private(set) var streaming = false
     @Published private(set) var queuedSeconds = 0
@@ -103,6 +107,29 @@ import Combine
     private var openingKey: String?
     private let liveCapacity = 5
     private let targetSeconds: Double = 21 * 60
+    static let resumeSeconds = 5
+
+    private var localLive: Bool {
+        #if SUITING_MAGENTA
+        if magenta != nil { return false }
+        #endif
+        return live && !online && (wantsFlash || checkingStartup)
+    }
+    var buffering: Bool { waiting && localLive }
+
+    // The service publishes complete recordings. Count playable audio, never
+    // generation time, a partial download, a duplicate or a previous direction.
+    private var unavailableKeys: Set<String> {
+        var keys = previousSession.union(historyKeys.values).union(skipped)
+        if let current = recordings[piece.id] { keys.insert(current.key) }
+        return keys
+    }
+    private var liveSupply: [Track] {
+        var seen = unavailableKeys
+        return (queue + reserves).filter {
+            $0.seconds.isFinite && $0.seconds > 0 && $0.fits(direction) && seen.insert($0.key).inserted
+        }
+    }
 
     init(shelf: FlashShelf = FlashShelf()) {
         self.shelf = shelf
@@ -119,6 +146,7 @@ import Combine
     var backupCount: Int { reserves.count }
     var isFavorite: Bool { isFavorite(piece) }
     var bufferedSeconds: Int {
+        if localLive { return Int(liveSupply.reduce(0.0) { $0 + $1.seconds }) }
         let backup = wantsFlash && !online ? reserves : []
         return Int((queue + backup).reduce(0.0) { $0 + $1.seconds })
     }
@@ -134,7 +162,7 @@ import Combine
         })
     }
     var canPrepareAhead: Bool {
-        started && live && !playing && !online && engine?.suno.active == false &&
+        started && live && !playbackRequested && !online && engine?.suno.active == false &&
             wantsFlash && server != nil && direction == Direction() && error == nil &&
             engine?.generationError == nil && (engine?.freeBytes ?? 0) >= 2_000_000_000 && unheardSeconds < 20 * 60
     }
@@ -187,6 +215,7 @@ import Combine
                 let used = Set((self.reserves + self.queue + Array(self.recordings.values)).map(\.key))
                 self.savedAudio = library.filter { !used.contains($0.key) }
                 self.seedReserves()
+                if self.buffering { self.pump() }
             }
         }
         await service
@@ -210,7 +239,9 @@ import Combine
         savedAudio = saved
         engine = store
         server = store?.client
+        #if SUITING_MAGENTA
         magenta = store?.magenta
+        #endif
         wantsFlash = store?.flashSelected ?? false
         online = store?.suno.active ?? false
         if let store {
@@ -236,8 +267,12 @@ import Combine
                 .store(in: &subscriptions)
             store.$selected.dropFirst().receive(on: DispatchQueue.main)
                 .sink { [weak self] _ in self?.syncEngine(switchedModel: true) }.store(in: &subscriptions)
-            store.$client.combineLatest(store.$flashSelected, store.$magenta)
-                .dropFirst().receive(on: DispatchQueue.main)
+            #if SUITING_MAGENTA
+            let outputChanges = store.$client.combineLatest(store.$flashSelected, store.$magenta)
+            #else
+            let outputChanges = store.$client.combineLatest(store.$flashSelected)
+            #endif
+            outputChanges.dropFirst().receive(on: DispatchQueue.main)
                 .sink { [weak self] _ in self?.syncEngine() }.store(in: &subscriptions)
             store.$retryID.dropFirst().receive(on: DispatchQueue.main)
                 .sink { [weak self] _ in self?.retry() }.store(in: &subscriptions)
@@ -303,7 +338,9 @@ import Combine
         checkingStartup = false
         engine?.suno.stop()
         cancelProducer()
+        #if SUITING_MAGENTA
         magenta = nil
+        #endif
         replayBeforeStream = false
         output?.delegate = nil
         output?.stop()
@@ -323,7 +360,7 @@ import Combine
         sessionNotes.removeAll()
         direction = Direction()
         appliedDirection = Direction()
-        playing = true
+        playbackRequested = true
         repeating = false
         waiting = false
         progress = 0
@@ -338,16 +375,24 @@ import Combine
     }
 
     private func syncEngine(switchedModel: Bool = false) {
+        #if SUITING_MAGENTA
         guard started, let engine, switchedModel || server != engine.client ||
                 magenta !== engine.magenta || wantsFlash != engine.flashSelected else { return }
         let changedSource = switchedModel || wantsFlash != engine.flashSelected
         server = engine.client
         magenta = engine.magenta
+        #else
+        guard started, let engine, switchedModel || server != engine.client || wantsFlash != engine.flashSelected else { return }
+        let changedSource = switchedModel || wantsFlash != engine.flashSelected
+        server = engine.client
+        #endif
         wantsFlash = engine.flashSelected
         guard !online else { return }
         let wasStreaming = streaming
         cancelProducer()
+        #if SUITING_MAGENTA
         if magenta == nil { replayBeforeStream = false }
+        #endif
         // A transient disconnect keeps every buffered Flash song available.
         if changedSource {
             queue.removeAll()
@@ -356,7 +401,7 @@ import Combine
             seedReserves()
         }
         if wasStreaming { bridgeFromLive() }
-        if output == nil && wantsFlash && !reserves.isEmpty { playReserve(0, overlap: false) }
+        if output == nil && !waiting && wantsFlash && !reserves.isEmpty { playReserve(0, overlap: false) }
         pump()
     }
 
@@ -405,6 +450,7 @@ import Combine
         guard enabled != live else { return }
         live = enabled
         if !enabled { preparingAhead = false }
+        #if SUITING_MAGENTA
         if magenta != nil && !online {
             let wasStreaming = streaming
             cancelProducer()
@@ -415,10 +461,11 @@ import Combine
             pump()
             return
         }
+        #endif
         if !enabled && !online {
             if ready || recovery != nil { cancelProducer() }
             if queue.count > 1 { queue.removeSubrange(1...) }
-        } else if waiting && playing {
+        } else if waiting && playing && !localLive {
             transition(automatic: true)
         }
         pump()
@@ -429,22 +476,26 @@ import Combine
         else if let note, let id = engine?.memory.addNote(note) { sessionNotes.append(id) }
         guard newValue != direction else { return }
         direction = newValue
+        #if SUITING_MAGENTA
         if let stream {
             // Keep the decoder history and all already-scheduled audio intact.
             stream.steer(candidate)
             return
         }
+        #endif
         rebuildQueue(steering: true)
     }
 
     private func memoryChanged(_ event: ListeningMemory.Change) {
         // Never interpret a partial play across a privacy boundary.
         visit = ListeningVisit()
+        #if SUITING_MAGENTA
         if streaming {
             // Never persist a partial recording across a privacy boundary.
             streamPCM.removeAll()
             streaming = false
         }
+        #endif
         // Never submit another billable request as a side effect of a privacy control.
         if online { engine?.suno.stop() }
         switch event {
@@ -506,7 +557,9 @@ import Combine
         mutedForInput = recording
         if recording { stopTail() }
         output?.setVolume(volume, fadeDuration: recording ? 0.08 : 0.30)
+        #if SUITING_MAGENTA
         stream?.setVolume(volume)
+        #endif
     }
 
     func tick() {
@@ -516,24 +569,29 @@ import Combine
         let time = player.currentTime
         if let signal = visit.sample(time, duration: player.duration) { learn(signal) }
         progress = time / max(0.1, player.duration)
+        #if SUITING_MAGENTA
         if replayBeforeStream, live, playing, magenta != nil, !online, player.duration - time <= 1.6 {
             replayBeforeStream = false
             pump()
         }
         if stream != nil { return }
-        // Overlap the actual audio, including fallback tracks. The finish delegate
-        // still advances if the app was asleep or the timer missed the transition.
+        #endif
+        // Only crossfade to a ready track. Otherwise let the last note play
+        // and let the finish delegate enter the waiting state exactly once.
         if live, playing, time > 0.25, player.duration - time <= min(1.5, player.duration * 0.25) {
+            if localLive && liveSupply.isEmpty { return }
             transition(automatic: true)
         }
     }
 
     func seek(_ value: Double) {
         guard let player = output else { return }
+        #if SUITING_MAGENTA
         if stream != nil, !streaming, (1 - value) * player.duration > 1.6 {
             stopStream()
             replayBeforeStream = true
         }
+        #endif
         stopTail()
         player.volume = volume
         progress = min(0.999, max(0, value))
@@ -543,11 +601,13 @@ import Combine
 
     func toggle() {
         webSong = nil
-        if error != nil { playing = true; retry(); return }
-        playing.toggle()
+        if error != nil { playbackRequested = true; retry(); return }
+        playbackRequested.toggle()
+        #if SUITING_MAGENTA
         if playing { stream?.resume() } else { stream?.pause() }
-        if playing { preparingAhead = false }
-        if !playing {
+        #endif
+        if playbackRequested { preparingAhead = false }
+        if !playbackRequested {
             requestedReplay?.cancel()
             stopTail()
             output?.pause()
@@ -610,7 +670,9 @@ import Combine
     }
 
     private func traits(for item: Piece) -> Set<MusicTrait> {
+        #if SUITING_MAGENTA
         if streaming && item.id == piece.id { return streamTraits }
+        #endif
         if let track = recordings[item.id] { return track.traits }
         guard let engine, engine.memory.enabled, let key = identity(item) else { return [] }
         return engine.recent.items.first(where: { $0.key == key })?.traits ?? engine.memory.tags(for: key)
@@ -672,11 +734,13 @@ import Combine
     func like() { like(piece) }
 
     func like(_ item: Piece) {
+        #if SUITING_MAGENTA
         if streaming && item.id == piece.id && !isFavorite(item) {
             // Save exactly the music heard up to the tap, never a regenerated take.
             let snapshot = streamTrack()
             recordings[item.id] = snapshot
         }
+        #endif
         guard let key = identity(item) else { return }
         let adding = !isFavorite(item)
         let tags = traits(for: item)
@@ -703,8 +767,10 @@ import Combine
 
     func pauseForWebPlayer() {
         requestedReplay?.cancel()
-        playing = false
+        playbackRequested = false
+        #if SUITING_MAGENTA
         stream?.pause()
+        #endif
         stopTail()
         output?.pause()
         output?.volume = volume
@@ -722,7 +788,7 @@ import Combine
         let song = history.first(where: { $0.sunoID == id }) ?? favorites.first(where: { $0.sunoID == id })
             ?? Piece(id: historySerial, direction: Direction(), savedTitle: title, sunoID: id)
         historySerial += 1
-        playing = true
+        playbackRequested = true
         play(Track(piece: song, data: data, key: "suno:" + id, traits: traits(for: song)), manualReplay: true)
     }
 
@@ -745,7 +811,7 @@ import Combine
                 do {
                     let data = try await engine.suno.replay(id: id)
                     guard let self, self.started, !Task.isCancelled, engine.suno.signedIn else { return }
-                    self.playing = true
+                    self.playbackRequested = true
                     self.play(Track(piece: item, data: data, key: "suno:" + id,
                                     traits: self.traits(for: item)), manualReplay: true)
                     self.pump()
@@ -760,13 +826,15 @@ import Combine
         else if let key = identity(item), let data = localRecording(item, key: key) {
             track = Track(piece: item, data: data, key: key, traits: traits(for: item))
         } else { favoriteIssue = "这首歌的原版录音已不可用。"; return }
-        playing = true
+        playbackRequested = true
         play(track, manualReplay: true)
         pump()
     }
 
     func advance() {
+        guard !buffering else { return }
         requestedReplay?.cancel()
+        #if SUITING_MAGENTA
         if let stream {
             if !playing {
                 stopStream()
@@ -781,12 +849,42 @@ import Combine
             pump()
             if stream != nil { return }
         }
+        #endif
         transition(automatic: false)
     }
 
     private func learn(_ signal: ListeningMemory.Signal) {
         guard let track = recordings[piece.id] else { return }
         engine?.memory.record(signal, key: track.key, traits: track.traits)
+    }
+
+    private func playFromSupply(_ track: Track, overlap: Bool) {
+        queue.removeAll { $0.key == track.key }
+        reserves.removeAll { $0.key == track.key }
+        play(track, overlap: overlap)
+    }
+
+    private func resumeIfReady() {
+        guard waiting, !online else { return }
+        if localLive {
+            // A skip in regular mode can leave the previous player attached.
+            // Detach it on entry to LIVE too, so Play cannot restart that song.
+            if let old = output {
+                old.delegate = nil
+                old.stop()
+                output = nil
+                stopTail()
+                repeating = false
+            }
+            guard playbackRequested else { return }
+            let supply = liveSupply
+            guard let next = supply.first,
+                  supply.reduce(0.0, { $0 + $1.seconds }) >= Double(Self.resumeSeconds) else { return }
+            playFromSupply(next, overlap: false)
+        } else if output == nil && !queue.isEmpty {
+            // Leaving LIVE releases the minimum, even if the producer is offline.
+            play(queue.removeFirst())
+        }
     }
 
     private func transition(automatic: Bool) {
@@ -800,7 +898,15 @@ import Combine
             skipped = [current] + skipped.filter { $0 != current }.prefix(4)
         }
         let fade = live && automatic
-        if let slot = queue.firstIndex(where: { $0.key != current && !skipped.contains($0.key) }) {
+        if localLive {
+            if let next = liveSupply.first {
+                playFromSupply(next, overlap: fade)
+            } else {
+                if automatic { gapCount += 1 }
+                waiting = true
+                progress = automatic ? 1 : 0
+            }
+        } else if let slot = queue.firstIndex(where: { $0.key != current && !skipped.contains($0.key) }) {
             play(queue.remove(at: slot), overlap: fade)
         } else if !online && (wantsFlash || checkingStartup),
                   let index = reserves.firstIndex(where: { $0.fits(direction) && !skipped.contains($0.key) && $0.key != current }) {
@@ -858,7 +964,9 @@ import Combine
     // One producer, independent from playback. Only direction/source changes,
     // explicit stops and retries can invalidate the in-flight generation.
     private func cancelProducer() {
+        #if SUITING_MAGENTA
         stopStream()
+        #endif
         preparingAhead = false
         revision += 1
         pending?.cancel()
@@ -873,24 +981,32 @@ import Combine
     }
 
     private func pump() {
-        guard started, pending == nil, recovery == nil, error == nil, !checkingStartup else { return }
+        guard started, error == nil else { return }
+        resumeIfReady()
+        guard pending == nil, recovery == nil, error == nil,
+              !checkingStartup || (wantsFlash && server != nil) else { return }
         if online || engine?.suno.active == true {
             if online { pumpSuno() }
             return
         }
+        #if SUITING_MAGENTA
+        let hasStreamSource = magenta != nil
         if live, let magenta {
             if output == nil { replayBeforeStream = false }
             if !replayBeforeStream && stream == nil { startStream(magenta) }
             return
         }
-        if wantsFlash && server == nil && magenta == nil {
+        #else
+        let hasStreamSource = false
+        #endif
+        if wantsFlash && server == nil && !hasStreamSource {
             if engine?.starting != true { engine?.generationError = "本机服务已断开，等待重新连接" }
             return
         }
         // Pausing limits work to the immediate queue unless the listener
         // explicitly asked for one local top-up while paused.
         if preparingAhead && (extraBudget <= 0 || !canPrepareAhead) { preparingAhead = false }
-        let continuous = live && wantsFlash && (playing || preparingAhead)
+        let continuous = live && wantsFlash && (playbackRequested || preparingAhead)
         guard continuous || queue.count < (live ? liveCapacity : 1) else {
             engine?.generation = live ? "已备好 \(buffered) 首" : "下一首已就绪"
             return
@@ -898,7 +1014,9 @@ import Combine
         if preparingAhead { extraBudget -= 1 }
         let item = candidate
         let client = server
+        #if SUITING_MAGENTA
         let renderer = magenta
+        #endif
         if wantsFlash, let free = engine?.freeBytes, free < 1_500_000_000 {
             generationFailed("磁盘空间不足，请先腾出空间", lowSpace: true)
             return
@@ -909,41 +1027,55 @@ import Combine
         generating = true
         pending = Task { [weak self] in
             do {
-                let data: Data
-                if let renderer, item.viaFlash {
-                    data = try await renderer.render(item) { [weak self] text in
-                        Task { @MainActor [weak self] in
-                            guard let self, self.revision == ticket, self.pending != nil else { return }
-                            self.engine?.generation = text
-                        }
+                try Task.checkCancellation()
+                let onUpdate: @Sendable (String) -> Void = { [weak self] text in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.revision == ticket, self.pending != nil else { return }
+                        self.engine?.generation = text
                     }
-                } else if let client, item.viaFlash {
-                    let prompt = item.flashPrompt()
-                    data = try await client.generate(caption: prompt.caption, lyrics: prompt.lyrics,
-                        bpm: prompt.bpm, duration: prompt.duration, seed: prompt.seed) { [weak self] text in
-                        Task { @MainActor [weak self] in
-                            guard let self, self.revision == ticket, self.pending != nil else { return }
-                            self.engine?.generation = text
-                        }
-                    }
-                } else {
-                    data = await Task.detached(priority: .userInitiated) { item.audio() }.value
                 }
+                let data: Data
+                #if SUITING_MAGENTA
+                if let renderer, item.viaFlash {
+                    data = try await renderer.render(item, progress: onUpdate)
+                } else {
+                    data = try await Self.render(item, client: client, onUpdate: onUpdate)
+                }
+                #else
+                data = try await Self.render(item, client: client, onUpdate: onUpdate)
+                #endif
                 try Task.checkCancellation()
                 let fresh = await Task.detached {
+                    #if SUITING_MAGENTA
                     Track(piece: item, data: data, key: ListeningMemory.recordingKey(data),
                           traits: renderer == nil ? MusicTrait.fromPiece(item) : item.magentaTraits)
+                    #else
+                    Track(piece: item, data: data, key: ListeningMemory.recordingKey(data),
+                          traits: MusicTrait.fromPiece(item))
+                    #endif
                 }.value
                 guard let self, self.revision == ticket, !Task.isCancelled else { return }
                 self.pending = nil
                 self.generating = false
+                guard fresh.seconds.isFinite, fresh.seconds > 0 else {
+                    self.generationFailed("生成的音频无法播放")
+                    return
+                }
                 self.failures = 0
                 self.serial += 1
+                if self.localLive && (self.unavailableKeys.contains(fresh.key) ||
+                    self.queue.contains(where: { $0.key == fresh.key }) ||
+                    self.reserves.contains(where: { $0.key == fresh.key })) {
+                    // Never let a duplicate consume a queue slot or become the
+                    // first song again when the listener turns LIVE off.
+                    self.pump()
+                    return
+                }
                 if item.viaFlash && item.direction == Direction() {
                     self.engine?.memory.rememberCached(fresh.key, traits: fresh.traits)
                     Task(priority: .utility) { [shelf = self.shelf] in await shelf.save(data) }
                 }
-                if self.output == nil || self.waiting {
+                if !self.buffering && (self.output == nil || self.waiting) {
                     self.play(fresh)
                 } else {
                     // Keep the immediate next song stable and bound memory even
@@ -1022,7 +1154,7 @@ import Combine
         engine?.generationError = message
         preparingAhead = false
         guard live else {
-            if output == nil { playing = false; error = "生成失败，点击播放重试" }
+            if output == nil { playbackRequested = false; error = "生成失败，点击播放重试" }
             return
         }
         failures += 1
@@ -1043,10 +1175,12 @@ import Combine
 
     private func play(_ track: Track, overlap: Bool = false, repeatPlay: Bool = false,
                       manualReplay: Bool = false) {
+        #if SUITING_MAGENTA
         if manualReplay, magenta != nil && live && !online {
             stopStream()
             replayBeforeStream = true
         }
+        #endif
         do {
             let player = try AVAudioPlayer(data: track.data)
             let old = output
@@ -1054,7 +1188,7 @@ import Combine
             let fade = overlap && old?.isPlaying == true && remaining > 0.08
             player.delegate = self
             player.volume = fade ? 0 : volume
-            guard player.prepareToPlay(), !playing || player.play() else { fail(); return }
+            guard player.prepareToPlay(), !playbackRequested || player.play() else { fail(); return }
             old?.delegate = nil
             stopTail()
             if fade {
@@ -1099,11 +1233,21 @@ import Combine
             artwork: artwork(for: piece), traits: track.traits, data: track.data)
     }
 
+    private nonisolated static func render(_ item: Piece, client: FlashClient?,
+                                           onUpdate: @escaping @Sendable (String) -> Void) async throws -> Data {
+        if let client, item.viaFlash {
+            let prompt = item.flashPrompt()
+            return try await client.generate(caption: prompt.caption, lyrics: prompt.lyrics,
+                bpm: prompt.bpm, duration: prompt.duration, seed: prompt.seed, progress: onUpdate)
+        }
+        return await Task.detached(priority: .userInitiated) { item.audio() }.value
+    }
+
     private func fail() {
         stopTail()
         output?.pause()
         error = "未能播放，按播放键重试"
-        playing = false
+        playbackRequested = false
     }
 
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
@@ -1117,6 +1261,7 @@ import Combine
 
 // MARK: - Real-time local instrumental playback
 private extension Deck {
+    #if SUITING_MAGENTA
     func startStream(_ session: MagentaSession) {
         revision += 1
         let ticket = revision
@@ -1216,6 +1361,7 @@ private extension Deck {
         stopTail()
         engine?.generation = ""
     }
+    #endif
 
     func bridgeFromLive() {
         guard started, output == nil else { return }

@@ -56,7 +56,7 @@ import AVFoundation
             throw Check.failed("timeout " + label + " buffer \(deck.queuedSeconds) progress \(deck.progress) " + engine.preparingRuntime)
         }
         await engine.bootstrap()
-        try require(engine.choosing && engine.selected == .magenta && !engine.connected, "first launch")
+        try require(engine.choosing && engine.selected == .flash && !engine.connected, "Flash preselected before choosing Magenta")
         engine.choose(ModelChoice(.magenta))
         try await wait("Magenta ready", timeout: 90) { engine.magenta != nil && !engine.starting }
         try require(engine.ownsService && engine.client == nil && defaults.bool(forKey: "livePlayback"), "session isolation")
@@ -70,7 +70,32 @@ import AVFoundation
         }
         try await wait("LIVE started", timeout: 35) { deck.streaming && deck.hasOutput && deck.queuedSeconds >= 2 }
         print("first playback", Date().timeIntervalSince(began), "s")
+        // A bundled opening track is already in Recent when LIVE takes over.
+        // Compare against that exact history and verify the newly recorded WAV.
+        var previousKeys = engine.recent.items.map(\.key)
+        if let url = Bundle.main.url(forResource: "Opening", withExtension: "wav") {
+            let data = try Data(contentsOf: url)
+            try require(previousKeys == [ListeningMemory.recordingKey(data)], "opening history")
+        } else {
+            try require(previousKeys.isEmpty, "unexpected startup history")
+        }
+        func completedMinute(_ title: String) throws -> Data {
+            let items = engine.recent.items
+            try require(items.count == previousKeys.count + 1 &&
+                        items.dropFirst().map(\.key) == previousKeys, "one new LIVE recording")
+            guard let latest = items.first, latest.title == title,
+                  let data = engine.recent.audio(for: latest.key) else {
+                throw Check.failed("missing LIVE minute")
+            }
+            let audio = try AVAudioPlayer(data: data)
+            try require(audio.duration == 60 && audio.numberOfChannels == 2 &&
+                        ListeningMemory.recordingKey(data) == latest.key, "invalid LIVE minute")
+            previousKeys = items.map(\.key)
+            print("PASS 60s stereo recording, previous history retained, total", items.count)
+            return data
+        }
         let first = deck.piece.id
+        let firstTitle = deck.piece.title
         let note = "钢琴多一些，放慢一点"
         let direction = Direction().adjustFlash(note)
         let prompt = Piece(id: first, direction: direction).magentaPrompt
@@ -89,14 +114,16 @@ import AVFoundation
         try await wait("resume") { deck.progress > stopped }
         if extended {
             try await wait("60s boundary", timeout: 70) { deck.piece.id != first && deck.progress > 0.1 }
-            try require(engine.recent.items.count == 1 && deck.gapCount == 0, "continuity and history")
-            let data = engine.recent.audio(for: engine.recent.items[0].key)!
+            let data = try completedMinute(firstTitle)
+            try require(deck.gapCount == 0, "first boundary gaps \(deck.gapCount)")
             try data.write(to: root.appending(path: "live-minute.wav"), options: .atomic)
             let second = deck.piece.id
+            let secondTitle = deck.piece.title
             try await wait("130s across two boundaries", timeout: 80) {
                 deck.piece.id != second && deck.progress >= 11.0 / 60
             }
             try require(deck.gapCount == 0 && deck.streaming && deck.queuedSeconds <= 3, "second boundary")
+            _ = try completedMinute(secondTitle)
             let position = deck.progress
             deck.seek(0.8)
             try require(deck.progress == position, "live must ignore seek")

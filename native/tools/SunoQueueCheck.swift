@@ -1,4 +1,4 @@
-// swiftc -O native/{Deck,MagentaAssets,MagentaSession,MagentaLive,MagentaPrompt,MagentaRuntime,Direction,FavoriteLibrary,RecentLibrary,FlashClient,FlashPrompt,FlashShelf,GeneratorStore,ListeningMemory,ModelDownload,LocalModels,StepAssets,ACERuntime,MusicPreview,MusicTraits,SunoSession,SunoFiles,tools/SunoQueueCheck}.swift -o /tmp/SunoQueueCheck
+// swiftc -O native/{Deck,Direction,FavoriteLibrary,RecentLibrary,FlashClient,FlashPrompt,FlashShelf,GeneratorStore,ListeningMemory,ModelDownload,LocalModels,StepAssets,ACERuntime,MusicPreview,MusicTraits,SunoSession,SunoFiles,tools/SunoQueueCheck}.swift -o /tmp/SunoQueueCheck
 // No network, browser grant or local service. Keep the real preview paused.
 // Where advancing a running deck is necessary, only silent generated PCM is used.
 import Foundation

@@ -2,11 +2,18 @@ import AVFoundation
 import Foundation
 
 enum LocalModel: String, CaseIterable, Identifiable, Sendable {
-    case magenta, flash, turbo, sft
+    // The release catalog and persisted IDs use the same closed set.
+    case flash
+    #if SUITING_MAGENTA
+    case magenta
+    #endif
+    case turbo, sft
     var id: String { rawValue }
     var shortName: String {
         switch self {
+        #if SUITING_MAGENTA
         case .magenta: "Magenta"
+        #endif
         case .flash: "Flash"
         case .turbo: "Turbo"
         case .sft: "SFT"
@@ -14,7 +21,9 @@ enum LocalModel: String, CaseIterable, Identifiable, Sendable {
     }
     var name: String {
         switch self {
+        #if SUITING_MAGENTA
         case .magenta: "Magenta RT 2 Small"
+        #endif
         case .flash: "ACE Music V1 Flash"
         case .turbo, .sft: "ACE-Step 1.5 \(shortName)"
         }
@@ -23,7 +32,9 @@ enum LocalModel: String, CaseIterable, Identifiable, Sendable {
     // Magenta uses a separate streaming runtime, never an ACE model or service.
     var arguments: [String] {
         switch self {
+        #if SUITING_MAGENTA
         case .magenta: []
+        #endif
         case .flash: ["--model", "flash", "--bits", "4"]
         case .turbo, .sft:
             ["--model", "ace-step-1.5", "--step-dit", rawValue, "--step-lm", "0.6B", "--step-vae", "official"]

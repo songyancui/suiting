@@ -53,6 +53,19 @@ struct ModelPicker: View {
         return "需下载 " + modelSize(amount) + "  ·  可用 " + modelSize(engine.freeBytes)
     }
 
+    private var preparationNote: String {
+        if engine.spaceProblem(selection) != nil {
+            if firstLaunch && LocalModel.allCases.allSatisfy({ engine.spaceProblem([$0]) != nil }) {
+                return "当前空间不足。可先试听，腾出空间后再到设置下载。"
+            }
+            if firstLaunch && selection.contains(.flash) {
+                return "已含 2.5 GB 预留空间。可取消勾选 Flash，改选其他模型或先试听。"
+            }
+            return "已计入 2.5 GB 预留空间，用于运行和保存歌曲。"
+        }
+        return "首次启动时会按需下载运行组件。"
+    }
+
     private var actionTitle: String {
         if !firstLaunch { return selection.count > 1 ? "并行下载" : "开始下载" }
         if !engine.missing([choice.primary]).isEmpty { return "下载并使用" }
@@ -62,7 +75,9 @@ struct ModelPicker: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text(firstLaunch ? "选择本地模型" : "批量下载").font(.system(size: 19, weight: .semibold))
-            Text(firstLaunch ? "可并行下载，只启动默认模型。" : "可以同时下载多个模型，完成后手动切换。")
+            Text(firstLaunch && engine.needsReplacement
+                 ? "之前的模型暂不可用。请选择新模型，或先试听。"
+                 : firstLaunch ? "可并行下载，只启动默认模型。" : "可以同时下载多个模型，完成后手动切换。")
                 .foregroundStyle(muted).font(.system(size: 12)).padding(.top, 6)
             VStack(spacing: 3) {
                 ForEach(LocalModel.allCases) { model in row(model) }
@@ -73,7 +88,7 @@ struct ModelPicker: View {
             }.font(.system(size: 12))
                 .foregroundStyle(engine.spaceProblem(selection) == nil ? muted : .orange)
             if !selection.isEmpty {
-                Text(engine.spaceProblem(selection) != nil ? "已预留 2.5 GB 供运行和保存歌曲。" : "首次启动时会按需下载运行组件。")
+                Text(preparationNote)
                     .font(.system(size: 11)).foregroundStyle(muted).padding(.top, 5)
             }
             HStack {

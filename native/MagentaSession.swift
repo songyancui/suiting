@@ -1,3 +1,4 @@
+#if SUITING_MAGENTA
 import Foundation
 import Darwin
 
@@ -141,3 +142,4 @@ final class MagentaSession: @unchecked Sendable {
         return wav
     }
 }
+#endif

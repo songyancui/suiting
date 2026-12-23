@@ -33,11 +33,29 @@ struct SuitingPreview: App {
     }
 }
 
+private extension Deck {
+    var bufferProgress: Double {
+        min(1, Double(bufferedSeconds) / Double(Deck.resumeSeconds))
+    }
+
+    var bufferStatus: String {
+        if !playbackRequested {
+            return bufferedSeconds >= Deck.resumeSeconds ? "已暂停 · 下一首已就绪" : "已暂停 · 等待下一首"
+        }
+        let prefix = bufferedSeconds > 0 ? "已备 \(bufferedSeconds) 秒" : (generating ? "正在生成" : "等待下一首")
+        return prefix + " · 备满 \(Deck.resumeSeconds) 秒自动续播"
+    }
+}
+
 private struct QuickControls: View {
     @ObservedObject var deck: Deck
     @Environment(\.openWindow) private var openWindow
     var body: some View {
-        if deck.hasOutput {
+        if deck.buffering {
+            Text(deck.bufferStatus)
+            Button(deck.playbackRequested ? "取消自动续播" : "播放") { deck.toggle() }
+            Divider()
+        } else if deck.hasOutput {
             Text(deck.piece.title)
             Button(deck.playing ? "暂停" : "播放") { deck.toggle() }
             Button("下一首") { deck.advance() }
@@ -89,10 +107,15 @@ struct PlayerView: View {
     private var paper: Color { scheme == .dark ? Color(red: 0.12, green: 0.125, blue: 0.12) : Color(red: 1, green: 0.996, blue: 0.984) }
     private var ink: Color { scheme == .dark ? Color(white: 0.95) : Color(white: 0.14) }
     private var pine: Color { scheme == .dark ? Color(red: 0.57, green: 0.85, blue: 0.73) : Color(red: 0.125, green: 0.42, blue: 0.35) }
+    #if SUITING_MAGENTA
     private var usingMagenta: Bool { engine.magenta != nil && !engine.suno.active }
     private var vocalRequest: Bool {
         usingMagenta && Direction().adjustFlash(ui.draft).asksForVocals
     }
+    #else
+    private var usingMagenta: Bool { false }
+    private var vocalRequest: Bool { false }
+    #endif
     private var revision: Direction? {
         let text = ui.draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !vocalRequest else { return nil }
@@ -103,7 +126,9 @@ struct PlayerView: View {
         if voice.busy { return "正在准备麦克风…" }
         if voice.listening { return "正在听…  停顿后自动结束" }
         if ui.draft.isEmpty { return voice.errorMessage ?? "说出或输入想要的变化" }
+        #if SUITING_MAGENTA
         if vocalRequest { return "Magenta 生成纯音乐，想听人声请切换到 Flash" }
+        #endif
         guard let revision else { return "可以调整钢琴多少和节奏快慢" }
         return (deck.streaming ? "接下来 · " : "下一首 · ") + (revision.label.isEmpty ? "恢复默认" : revision.label)
     }
@@ -202,7 +227,7 @@ struct PlayerView: View {
             }
             if liveMode && engine.flashSelected && !engine.suno.active && !usingMagenta {
                 PrepareControl(deck: deck)
-                if deck.playing { Text("暂停后可额外备曲") }
+                if deck.playbackRequested { Text("暂停后可额外备曲") }
                 else if deck.direction != Direction() { Text("清除临时调整后可用") }
             }
         }
@@ -210,12 +235,14 @@ struct PlayerView: View {
     }
 
     private var liveStatus: String {
+        #if SUITING_MAGENTA
         if usingMagenta {
             if !deck.playing { return "Magenta · 已暂停" }
             if deck.waiting { return "Magenta · 正在缓冲" }
             if deck.streaming { return "Magenta · 边听边生成" }
             return deck.generating ? "Magenta · 正在准备" : "回听中 · 稍后继续 LIVE"
         }
+        #endif
         let seconds = deck.bufferedSeconds
         let duration = seconds < 60 ? "\(seconds) 秒" : "\(seconds / 60) 分 \(seconds % 60) 秒"
         let supply = seconds > 0 ? " · 已备 " + duration : ""
@@ -259,8 +286,11 @@ struct PlayerView: View {
                 } else if let issue = engine.generationError, engine.flashSelected && !engine.suno.active {
                     SettingsLink {
                         Text(issue.contains("磁盘") ? "空间不足 · 查看设置" :
+                             deck.buffering ? "等待恢复生成 · 查看设置" :
                              liveMode && deck.hasOutput ? "本机曲目接播 · 查看设置" : "生成暂停 · 查看设置")
                     }.buttonStyle(.plain).foregroundStyle(.secondary)
+                } else if deck.buffering {
+                    Text(deck.bufferStatus).foregroundStyle(.secondary)
                 } else if deck.direction != Direction() {
                     HStack(spacing: 4) {
                         if engine.suno.active && engine.suno.remaining == 0 && !deck.generating && !deck.ready {
@@ -303,12 +333,12 @@ struct PlayerView: View {
             GeometryReader { geo in
                 ZStack(alignment: .leading) {
                     Capsule().fill(ink.opacity(0.13))
-                    Capsule().fill(ink.opacity(0.86)).frame(width: geo.size.width * deck.progress)
+                    Capsule().fill(ink.opacity(0.86)).frame(width: geo.size.width * (deck.buffering ? deck.bufferProgress : deck.progress))
                 }.frame(height: 2).frame(height: 20).contentShape(Rectangle())
                     .gesture(DragGesture(minimumDistance: 0).onChanged { deck.seek($0.location.x / geo.size.width) })
-                    .allowsHitTesting(!deck.streaming)
-                    .accessibilityElement().accessibilityLabel(deck.streaming ? "当前 LIVE 片段进度" : "进度")
-                    .accessibilityValue("\(Int(deck.progress * 100))%")
+                    .allowsHitTesting(!deck.streaming && !deck.buffering)
+                    .accessibilityElement().accessibilityLabel(deck.buffering ? "LIVE 缓冲" : deck.streaming ? "当前 LIVE 片段进度" : "进度")
+                    .accessibilityValue(deck.buffering ? deck.bufferStatus : "\(Int(deck.progress * 100))%")
                     .accessibilityAdjustableAction { d in deck.seek(deck.progress + (d == .increment ? 0.05 : -0.05)) }
             }.frame(width: 216, height: 20)
             HStack(spacing: 0) {
@@ -325,7 +355,7 @@ struct PlayerView: View {
                     .iconHint(deck.isFavorite ? "取消喜欢" : deck.streaming ? "喜欢并保存当前片段" : "喜欢这首歌")
                 Spacer()
                 Button { deck.toggle() } label: {
-                    Image(systemName: deck.playing ? "pause.fill" : "play.fill")
+                    Image(systemName: deck.playbackRequested ? "pause.fill" : "play.fill")
                         .font(.system(size: 16)).foregroundStyle(paper)
                         .frame(width: 44, height: 44).background(ink, in: Circle())
                 }.buttonStyle(.plain).keyboardShortcut(.space, modifiers: [])
@@ -334,6 +364,7 @@ struct PlayerView: View {
                 Spacer()
                 icon("forward.end.fill", "下一首", 16) { deck.advance() }
                     .iconHint("下一首  ⌘→")
+                    .disabled(deck.buffering)
                 Spacer()
                 icon("mic", "用语音调整后面的音乐 · ⌘L 打字", 18) { openEditor(true) }
                     .contextMenu { Button("用文字调整…") { openEditor(false) } }
@@ -345,6 +376,7 @@ struct PlayerView: View {
 
     private var playLabel: String {
         if deck.error != nil { return "重试播放" }
+        if deck.buffering && deck.playbackRequested { return "取消自动续播" }
         return deck.playing ? "暂停" : "播放"
     }
 

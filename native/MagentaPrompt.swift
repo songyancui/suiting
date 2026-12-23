@@ -1,3 +1,4 @@
+#if SUITING_MAGENTA
 import Foundation
 
 extension Direction {
@@ -67,3 +68,4 @@ extension Piece {
         return tags
     }
 }
+#endif

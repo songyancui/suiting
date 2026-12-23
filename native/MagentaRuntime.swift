@@ -1,3 +1,4 @@
+#if SUITING_MAGENTA
 import Foundation
 import Darwin
 import CryptoKit
@@ -136,3 +137,4 @@ enum MagentaRuntime {
         return child.terminationStatus == 0
     }
 }
+#endif
