@@ -126,7 +126,7 @@ codesign --verify --deep --strict --verbose=2 ./随听.app
 
 ```bash
 tmp=$(mktemp -d)
-swiftc -swift-version 5 native/ModelDownload.swift native/tools/DownloadCheck.swift -o "$tmp/DownloadCheck"
+swiftc -DSILENT_UI_TEST -swift-version 5 -target arm64-apple-macosx14.0 native/ModelDownload.swift native/tools/DownloadCheck.swift -o "$tmp/DownloadCheck"
 "$tmp/DownloadCheck"
 ```
 
