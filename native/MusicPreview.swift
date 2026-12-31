@@ -118,12 +118,18 @@ enum MusicPreview {
             let start = Int(time * Double(rate))
             let n = min(sample.count, frames - start, Int(length * Double(rate)))
             guard n > 0 else { return }
-            let release = Float(min(n, voice == .air ? rate / 3 : rate / 12))
+            let releaseFrames = min(n, voice == .air ? rate / 3 : rate / 12)
+            let release = Float(releaseFrames)
             let l = Float(gain * sqrt(1 - pan)), r = Float(gain * sqrt(1 + pan))
-            for i in 0..<n {
-                let v = sample[i] * min(1, Float(n - i) / release)
+            // Only the release needs an envelope. Avoid the per-frame
+            // division on the sustained portion of every layered note.
+            let tail = n - releaseFrames
+            var i = 0
+            while i < n {
+                let v = i < tail ? sample[i] : sample[i] * (Float(n - i) / release)
                 left[start + i] += v * l
                 right[start + i] += v * r
+                i += 1
             }
         }
 
@@ -181,11 +187,14 @@ enum MusicPreview {
             let r = exp(-decay / sr)
             let a = 2 * r * cos(omega), b = r * r
             var x = 0.0, y = -gain * sin(omega) / r
-            for i in 0..<min(wave.count, Int(10 * sr / decay)) {
+            let limit = min(wave.count, Int(10 * sr / decay))
+            var i = 0
+            while i < limit {
                 wave[i] += Float(x)
                 let next = a * x - b * y
                 y = x
                 x = next
+                i += 1
             }
         }
         var attack = 0.009

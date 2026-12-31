@@ -63,12 +63,12 @@ enum ListenerRole: Int, CaseIterable, Identifiable {
             case .maleVoice: return .bear
             case .guitar: return .minstrel
             case .strings: return top.contains(.brisk) ? .owl : .cello
-            case .rock: return .fox
+            case .rock, .metal: return .fox
             case .classical: return .conductor
             case .flute: return .flute
             case .bass: return .bass
             case .drums: return .jester
-            case .calm, .brisk, .instrumental, .noPiano: continue
+            case .calm, .brisk, .instrumental, .noPiano, .melodic, .restrainedRhythm: continue
             }
         }
         if top.contains(.brisk) { return top.contains(.instrumental) ? .herald : .sunrise }

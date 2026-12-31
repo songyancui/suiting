@@ -21,6 +21,7 @@ private final class PaneChoice: ObservableObject {
     @Published var selection: SettingsPane = .local
     @Published var music = false
     @Published var picking = false
+    @Published var flashOptions = false
     var firstSong: SunoSong?
 }
 
@@ -41,6 +42,72 @@ struct GeneratorAction: ButtonStyle {
     }
 }
 
+struct FlashModeOptions: View {
+    @ObservedObject var engine: GeneratorStore
+    let pine: Color
+
+    private func detail(_ mode: GeneratorStore.FlashMode) -> String {
+        switch mode {
+        case .standard: return "分阶段生成，适合日常听歌。"
+        case .lowMemory: return "省去辅助模型，减少编曲阶段的内存占用。生成可能更慢，听感也可能变化。"
+        case .resident: return "模型同时常驻，需至少 36 GB 内存。"
+        }
+    }
+
+    private var footer: String {
+        if let current = engine.runningFlashMode {
+            if let notice = engine.residentNotice {
+                return current == engine.flashMode ? notice + "。" :
+                    notice + "。下次启动尝试" + engine.flashMode.title + "模式。"
+            }
+            let lead = "当前使用" + current.title + "模式"
+            if current != engine.flashMode {
+                return lead + "。下次启动使用" + engine.flashMode.title + "模式。"
+            }
+            return lead + "。修改后下次启动生效。"
+        }
+        if engine.selected == .flash && engine.starting {
+            return "正在启动，修改将在下次启动时生效。"
+        }
+        if engine.externalReady(.flash) || (engine.connected && engine.selected == .flash && !engine.ownsService) {
+            return "外部服务不受影响。下次由随听启动 Flash 时生效。"
+        }
+        return "下次由随听启动 Flash 时生效。"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Flash 运行模式").font(.system(size: 13, weight: .semibold))
+            ForEach(GeneratorStore.FlashMode.allCases, id: \.self) { mode in
+                let selected = engine.flashMode == mode
+                let available = mode != .resident || ProcessInfo.processInfo.physicalMemory >= GeneratorStore.residentMemoryFloor
+                Button { engine.setFlashMode(mode) } label: {
+                    HStack(alignment: .top, spacing: 8) {
+                        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                            .font(.system(size: 13)).foregroundStyle(selected ? pine : .secondary)
+                            .accessibilityHidden(true)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(mode.title + (mode == .resident ? "（实验）" : ""))
+                                .font(.system(size: 12, weight: .medium))
+                            Text(detail(mode)).font(.system(size: 11)).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }.multilineTextAlignment(.leading)
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(7).contentShape(Rectangle())
+                    .background(pine.opacity(selected ? 0.08 : 0), in: RoundedRectangle(cornerRadius: 7))
+                }
+                .buttonStyle(.plain).disabled(!available)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+            Divider()
+            Text(footer).font(.system(size: 11)).foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(14).frame(width: 270)
+    }
+}
+
 struct GeneratorSettings: View {
     @ObservedObject var engine: GeneratorStore
     let deck: Deck
@@ -52,6 +119,12 @@ struct GeneratorSettings: View {
     private var muted: Color { Color(white: dark ? 0.69 : 0.39) }
     private var paper: Color { dark ? Color(white: 0.13) : Color(red: 1, green: 0.996, blue: 0.984) }
     private var pine: Color { dark ? Color(red: 0.57, green: 0.85, blue: 0.73) : Color(red: 0.125, green: 0.42, blue: 0.35) }
+    // All rows share the store's snapshot. The batch picker refreshes it
+    // itself while presented, so only one visible panel needs a timer.
+    private var watchesDownloads: Bool {
+        pane.selection == .local && !pane.picking &&
+            (engine.needsSpaceRefresh || engine.gettingFiles || !engine.missing(LocalModel.allCases).isEmpty)
+    }
     private var logURL: URL {
         #if SUITING_MAGENTA
         GeneratorStore.base.appending(path: engine.selected == .magenta ? "Runtime/magenta.log" : "Runtime/service.log")
@@ -78,7 +151,7 @@ struct GeneratorSettings: View {
 
             VStack(alignment: .leading, spacing: 0) {
                 if pane.selection == .profile {
-                    ListeningProfileView(memory: engine.memory, pine: pine, muted: muted)
+                    ListeningProfileView(memory: engine.memory, deck: deck, pine: pine, muted: muted)
                 } else {
                     HStack(spacing: 0) {
                         Text("AI 音乐生成器").font(.system(size: 17, weight: .semibold))
@@ -117,8 +190,25 @@ struct GeneratorSettings: View {
         .sheet(isPresented: $pane.music) {
             SunoMusicSheet(suno: engine.suno, deck: deck, pine: pine, firstSong: pane.firstSong)
         }
-        .onAppear { if engine.suno.unplayed != nil { pane.selection = .online } }
+        .onAppear { if engine.suno.unplayed != nil && !engine.showDownloads { pane.selection = .online } }
+        .onChange(of: engine.showDownloads, initial: true) { _, requested in
+            if requested {
+                pane.selection = .local
+                engine.showDownloads = false
+                engine.refreshDisk()
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            if pane.selection == .local { engine.refreshDisk() }
+        }
         .task { await refresh() }
+        .task(id: watchesDownloads) {
+            while watchesDownloads {
+                let busy = engine.needsSpaceRefresh || engine.gettingFiles
+                do { try await Task.sleep(for: .seconds(busy ? 3 : 4)) } catch { return }
+                engine.refreshDisk()
+            }
+        }
     }
 
     private func section(_ tab: SettingsPane, _ title: String, symbol: String, hint: String) -> some View {
@@ -142,6 +232,15 @@ struct GeneratorSettings: View {
                 .disabled(engine.checking || engine.starting)
             ForEach(LocalModel.allCases) { model in
                 Menu(model.name) {
+                    if model == .flash {
+                        Button("运行模式…") { pane.flashOptions = true }
+                        Divider()
+                    }
+                    if engine.canImport(model) {
+                        Button("导入已有模型…", systemImage: "folder.badge.plus") {
+                            selectExistingModel(model, engine: engine)
+                        }
+                    }
                     Link("模型说明与许可 ↗", destination: model.repository)
                     #if SUITING_MAGENTA
                     if model == .magenta,
@@ -168,6 +267,34 @@ struct GeneratorSettings: View {
         .iconHint("模型选项", at: .bottomTrailing)
     }
 
+    private var flashModeButton: some View {
+        let active = engine.runningFlashMode
+        let mode = active ?? engine.flashMode
+        let external = active == nil && (engine.externalReady(.flash) ||
+            (engine.selected == .flash && engine.connected && !engine.ownsService))
+        let label = external ? "模式" : (mode == .resident ? "常驻" : mode.title)
+        let pending = active != nil && active != engine.flashMode
+        return Button { pane.flashOptions = true } label: {
+            HStack(spacing: 3) {
+                Text(label)
+                Image(systemName: pending ? "clock" : "chevron.down")
+                    .font(.system(size: 9, weight: .medium))
+            }
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(pine)
+            .padding(.horizontal, 6).frame(height: 20)
+            .background(pine.opacity(0.09), in: Capsule()).contentShape(Capsule())
+        }
+        .buttonStyle(.plain).fixedSize()
+        .accessibilityLabel("Flash 运行模式")
+        .accessibilityValue(external ? "外部服务，已选" + mode.title :
+            mode.title + (pending ? "，下次启动使用" + engine.flashMode.title : ""))
+        .help(pending ? "下次由随听启动 Flash 时使用" + engine.flashMode.title : "选择 Flash 运行模式")
+        .popover(isPresented: $pane.flashOptions) {
+            FlashModeOptions(engine: engine, pine: pine)
+        }
+    }
+
     private func refresh() async {
         engine.refreshDisk()
         await engine.refreshService()
@@ -179,6 +306,7 @@ struct GeneratorSettings: View {
                 modelRow(model)
                 Divider()
             }
+            ImportNotice(engine: engine)
             if engine.suno.active {
                 HStack {
                     Text("正在使用 Suno").foregroundStyle(pine)
@@ -196,12 +324,18 @@ struct GeneratorSettings: View {
         let ready = engine.available(model)
         let resumable = engine.pending.contains(model) || engine.inventory.started(model)
         let issue = engine.downloadIssue(for: model)
-        let available = ready || engine.missing([model]).isEmpty
+        let space = engine.downloadSpace([model])
+        let remaining = engine.extraDownloadBytes([model])
+        let size = resumable && !engine.gettingFiles && remaining > 0 ? "待下载 " + modelSize(remaining) :
+            modelRowSize(remaining, addingToQueue: engine.gettingFiles)
+        let completeFiles = !ready && !engine.isDownloading(model) && engine.inventory.started(model) &&
+            engine.inventory.bytes(for: [model]) == 0
+        let available = running || ready || engine.missing([model]).isEmpty
         let status = running ? (engine.ownsService ? "运行中" : "本机服务") :
             current && engine.starting ? "启动中" :
             engine.externalReady(model) ? "本机服务" :
             ready ? "已下载" : available ? "预热中" :
-            resumable ? "已暂停 · \(Int(engine.progress(for: model) * 100))%" : modelSize(engine.extraDownloadBytes([model]))
+            completeFiles ? "待校验" : size
         return HStack(spacing: 10) {
             Image(systemName: model.symbol)
                 .font(.system(size: 17, weight: .medium))
@@ -213,15 +347,42 @@ struct GeneratorSettings: View {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
                     Text(model.name).font(.system(size: 13.5, weight: .medium)).foregroundStyle(ink)
+                        .minimumScaleFactor(0.93)
                     if current { Text("默认").font(.system(size: 10, weight: .medium)).foregroundStyle(pine) }
+                    if model == .flash { flashModeButton }
                 }.lineLimit(1)
                 if let state = engine.downloads[model], let package = engine.inventory.packages[model] {
                     downloadProgress(model, state: state, total: package.allBytes)
-                } else if let issue, !available {
-                    failure(issue).font(.system(size: 11)).lineLimit(1).help(issue)
+                } else if engine.folderInUse(model) {
+                    Text("正在校验本地文件…").font(.system(size: 11))
+                } else if engine.blockedBySpace(model), !available, let space, space.insufficient {
+                    Text(space.alreadyQueued > 0 ? size + " · 共需 " + modelSize(space.required) :
+                         "待下载 " + modelSize(space.remaining) + " + 预留 " + modelSize(ModelDownload.reserve))
+                        .font(.system(size: 11)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.9)
+                    HStack(spacing: 2) {
+                        Text("预计可用 " + modelSize(space.available) + " · 约差 " + space.deficit)
+                            .font(.system(size: 11)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.9)
+                            .foregroundStyle(dark ? Color.orange : Color(red: 0.69, green: 0.28, blue: 0.14))
+                        DiskSpaceInfo(engine: engine, models: [model])
+                    }
                 } else {
-                    Text(status + "  ·  " + model.description).font(.system(size: 11))
-                        .lineLimit(1).minimumScaleFactor(0.88)
+                    HStack(spacing: 2) {
+                        if let issue, !available {
+                            failure(issue).font(.system(size: 11)).lineLimit(2).minimumScaleFactor(0.9).help(issue)
+                        } else if !available, remaining > 0, let space, space.insufficient {
+                            Text((space.alreadyQueued > 0 ? size : "共需 " + modelSize(space.required)) +
+                                 " · 约差 " + space.deficit)
+                                .font(.system(size: 11)).monospacedDigit().lineLimit(1).minimumScaleFactor(0.9)
+                                .foregroundStyle(dark ? Color.orange : Color(red: 0.69, green: 0.28, blue: 0.14))
+                                .help(space.explanation)
+                        } else {
+                            Text(status + "  ·  " + model.description).font(.system(size: 11))
+                                .lineLimit(1).minimumScaleFactor(0.88)
+                        }
+                        if !available && remaining > 0 && engine.fileProblem([model]) == nil {
+                            DiskSpaceInfo(engine: engine, models: [model])
+                        }
+                    }
                 }
             }
             Spacer(minLength: 0)
@@ -229,6 +390,8 @@ struct GeneratorSettings: View {
                 action(transfer.pausing ? "暂停中" : "暂停", secondary: true) { engine.pauseDownload(model) }
                     .disabled(transfer.pausing)
                     .help("仅暂停 \(model.shortName)，保留进度")
+            } else if engine.folderInUse(model) {
+                ProgressView().controlSize(.small)
             } else if current && engine.starting {
                 action("取消", secondary: true) { engine.disable() }
             } else if running {
@@ -239,20 +402,24 @@ struct GeneratorSettings: View {
                     .disabled(engine.suno.active || engine.choosing)
                     .help("使用 \(model.shortName) 并设为默认，不影响其他下载")
             } else {
-                action(issue != nil ? "重试" : resumable ? "继续" : "下载", secondary: true) {
-                    engine.download(model)
-                }.disabled(engine.choosing)
-                    .help("后台下载 \(model.shortName)，完成后可手动切换")
+                VStack(spacing: 6) {
+                    action(issue != nil ? "重试" : completeFiles ? "校验" : resumable ? "继续" : "下载", secondary: true) {
+                        engine.download(model)
+                    }.disabled(engine.choosing)
+                        .help("后台下载 \(model.shortName)，完成后可手动切换")
+                    if issue != nil && engine.canImport(model) {
+                        Button("导入已有…") { selectExistingModel(model, engine: engine) }
+                            .buttonStyle(.plain).foregroundStyle(pine).font(.system(size: 11))
+                            .help("校验同一磁盘的已有文件，不自动下载")
+                    }
+                }
             }
-        }.frame(height: 53)
+        }.frame(minHeight: 53).padding(.vertical, issue == nil ? 0 : 6)
     }
 
     private func downloadProgress(_ model: LocalModel, state: GeneratorStore.DownloadState, total: Int64) -> some View {
         let fraction = engine.progress(for: model)
-        let percent = Int(fraction * 100)
-        let unit = total < 10_000_000 ? 1e6 : 1e9
-        let amount = String(format: "%.2f / %.2f ", Double(state.bytes) / unit, Double(total) / unit)
-            + (unit == 1e6 ? "MB" : "GB")
+        let label = ModelTransferLabel(bytes: state.bytes, total: total, verifying: state.detail.hasPrefix("校验"))
         return HStack(spacing: 7) {
             Capsule().fill(ink.opacity(0.09)).frame(minWidth: 48, maxWidth: .infinity)
                 .frame(height: 4)
@@ -261,12 +428,12 @@ struct GeneratorSettings: View {
                         Capsule().fill(pine).frame(width: proxy.size.width * fraction)
                     }
                 }
-            Text(state.detail.hasPrefix("校验") ? "校验" : "\(percent)%").foregroundStyle(pine)
-            Text(amount)
+            Text(label.phase).foregroundStyle(pine)
+            Text(label.amount)
         }.font(.system(size: 10.5)).monospacedDigit().lineLimit(1).frame(height: 13)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("\(model.shortName) 下载进度")
-            .accessibilityValue("\(percent)% · " + amount)
+            .accessibilityValue(label.phase + " · " + label.amount)
             .help(state.detail)
     }
 

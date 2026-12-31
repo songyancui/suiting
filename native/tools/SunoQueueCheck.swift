@@ -1,4 +1,4 @@
-// swiftc -O native/{Deck,Direction,FavoriteLibrary,RecentLibrary,FlashClient,FlashPrompt,FlashShelf,GeneratorStore,ListeningMemory,ModelDownload,LocalModels,StepAssets,ACERuntime,MusicPreview,MusicTraits,SunoSession,SunoFiles,tools/SunoQueueCheck}.swift -o /tmp/SunoQueueCheck
+// swiftc -O native/{ACEControls,Deck,FlashPlayback,Direction,FavoriteLibrary,RecentLibrary,FlashClient,FlashPrompt,FlashShelf,GeneratorStore,ListeningMemory,ModelDownload,LocalModels,StepAssets,ACERuntime,MusicPreview,MusicTraits,SunoSession,SunoFiles,tools/SunoQueueCheck}.swift -o /tmp/SunoQueueCheck
 // No network, browser grant or local service. Keep the real preview paused.
 // Where advancing a running deck is necessary, only silent generated PCM is used.
 import Foundation
@@ -50,6 +50,7 @@ struct SunoPlaybackIssue: LocalizedError, Sendable {
     static var mode = Mode.normal
     static var jobs: [String] = []
     static var replays: [String] = []
+    static var styles: [String] = []
     static var active = 0
     static var count: Int { jobs.count }
 
@@ -81,6 +82,7 @@ struct SunoPlaybackIssue: LocalizedError, Sendable {
         precondition(!style.isEmpty && !title.isEmpty && (15...360).contains(duration))
         precondition(UUID(uuidString: idempotencyKey) != nil && !Self.jobs.contains(idempotencyKey))
         Self.jobs.append(idempotencyKey)
+        Self.styles.append(style)
         let number = Self.count
         Self.active += 1
         defer { Self.active -= 1 }
@@ -123,6 +125,27 @@ struct SunoPlaybackIssue: LocalizedError, Sendable {
             preferences.removePersistentDomain(forName: suite)
             try? fm.removeItem(at: root)
         }
+        // A local-only vocal experiment must be rejected before the
+        // provider sees a request, even if a batch was just authorized.
+        do {
+            let batch = SunoSession(downloadFolder: root.appending(path: "NoCharge"))
+            batch.login()
+            try await until { batch.signedIn && !batch.usage.isEmpty }
+            batch.begin(limit: 1)
+            check(batch.canGenerate)
+            let hum = Direction().adjustFlash("女声哼唱，不要歌词")
+            check(hum.isHumming)
+            do {
+                _ = try await batch.render(Piece(id: 3, direction: hum, viaFlash: true))
+                check(false)
+            } catch is CancellationError {}
+            check(!batch.active && batch.remaining == 0 && batch.issue != nil && !batch.canGenerate)
+            check(SunoClient.count == 0 && batch.canBegin)
+            batch.begin(limit: 1)
+            check(batch.canGenerate && batch.issue == nil && SunoClient.count == 0)
+            batch.logout()
+            print("PASS local humming never submits or reserves an online attempt.")
+        }
         let shelf = FlashShelf(root: root.appending(path: "Cache"), minimumFreeBytes: 0)
         let models = root.appending(path: "Models")
         let memory = ListeningMemory(root: root)
@@ -147,8 +170,11 @@ struct SunoPlaybackIssue: LocalizedError, Sendable {
         try await until { deck.buffered == 2 && !deck.generating }
         check(session.remaining == 0 && SunoClient.count == 1 && deck.piece == initial)
         check(deck.nextPiece.sunoID == "take-1-a")
+        let cursorBeforeOnlineTake = deck.automaticPicksForCheck
         deck.advance()
         check(deck.piece.sunoID == "take-1-a" && deck.nextPiece.sunoID == "take-1-b")
+        check(deck.automaticPicksForCheck == cursorBeforeOnlineTake + 1)
+        check(deck.candidateIndexForCheck >= deck.automaticPicksForCheck + deck.buffered)
         deck.like()
         check(deck.isFavorite && deck.favoriteIssue == nil && memory.likedCount == 1)
         let favorite = memory.library.items.first!
@@ -287,6 +313,8 @@ struct SunoPlaybackIssue: LocalizedError, Sendable {
         check(SunoClient.replays.count == reads + 5 && SunoClient.count == jobs + 2)
         print("Completed clips: balance refresh, no paid retry, explicit playback-only recovery and logout passed.")
         try await checkDownloads()
+        try await checkLateBatchCannotBridgeNewDirection()
+        try await checkOnlineExplorationCursor()
     }
 
     @MainActor private static func checkDownloads() async throws {
@@ -373,5 +401,81 @@ struct SunoPlaybackIssue: LocalizedError, Sendable {
         }
         check(SunoClient.replays.count == streams && SunoClient.count == jobs && SunoClient.balance == balance)
         print("Downloaded originals replay from favorites and history after logout and restart without stream or generation.")
+    }
+
+    /// A paid response can arrive after the listener has edited the request.
+    /// The old response may remain available for an explicit replay, but it
+    /// must never be selected by automatic fallback for the newer direction.
+    @MainActor private static func checkLateBatchCannotBridgeNewDirection() async throws {
+        let suite = "local.suiting.late-direction." + UUID().uuidString
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(path: suite)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        let preferences = UserDefaults(suiteName: suite)!
+        defer {
+            preferences.removePersistentDomain(forName: suite)
+            try? fm.removeItem(at: root)
+        }
+        SunoClient.mode = .late
+        let shelf = FlashShelf(root: root.appending(path: "Cache"), minimumFreeBytes: 0)
+        let store = GeneratorStore(root: root.appending(path: "Models"), preferences: preferences,
+                                   memory: ListeningMemory(root: root))
+        let deck = Deck(shelf: shelf)
+        deck.toggle()
+        deck.start(store)
+        defer { deck.close(); store.shutdown() }
+        try await until { deck.hasOutput && deck.ready }
+        store.suno.login()
+        try await until { store.suno.signedIn }
+        store.suno.begin(limit: 1)
+        try await until { SunoClient.active == 1 }
+        let oldPiece = deck.piece
+        deck.update(Direction().adjustFlash("小提琴主奏"))
+        try await until { SunoClient.active == 0 && !deck.generating }
+        // The late clip is held because its original direction no longer fits.
+        // It must not become the next automatic song after the queue empties.
+        check(deck.nextPiece.sunoID == nil)
+        deck.advance()
+        check(deck.piece.sunoID == nil && deck.waiting)
+        check(deck.piece == oldPiece)
+        print("Late online batch cannot bridge a newer explicit direction")
+    }
+
+    /// Default Suno positions use the same five-slot exploration rhythm as
+    /// local Flash. The first two requests inherit an inferred melody taste,
+    /// while the third request lands on the fifth slot and deliberately opens
+    /// discovery. This observes the serialized style sent to the fake client,
+    /// without spending an online generation.
+    @MainActor private static func checkOnlineExplorationCursor() async throws {
+        let suite = "local.suiting.online-exploration." + UUID().uuidString
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appending(path: suite)
+        try fm.createDirectory(at: root, withIntermediateDirectories: false)
+        let preferences = UserDefaults(suiteName: suite)!
+        defer {
+            preferences.removePersistentDomain(forName: suite)
+            try? fm.removeItem(at: root)
+        }
+        SunoClient.mode = .normal
+        SunoClient.styles.removeAll()
+        let store = GeneratorStore(root: root.appending(path: "Models"), preferences: preferences,
+                                   memory: ListeningMemory(root: root))
+        store.memory.setLiked(true, key: "melody-signal", traits: [.melodic])
+        let deck = Deck(shelf: FlashShelf(root: root.appending(path: "Cache"), minimumFreeBytes: 0))
+        deck.start(store)
+        defer { deck.close(); store.shutdown() }
+        try await until { deck.hasOutput && deck.ready }
+        store.suno.login()
+        try await until { store.suno.signedIn }
+        store.suno.begin(limit: 3)
+        try await until { SunoClient.styles.count == 1 && deck.buffered == 2 && !deck.generating }
+        deck.setLive(true)
+        try await until { SunoClient.styles.count == 2 }
+        check(SunoClient.styles[0].contains("One clear, hummable main melody."))
+        check(SunoClient.styles[1].contains("One clear, hummable main melody."))
+        deck.advance()
+        try await until { SunoClient.styles.count == 3 }
+        check(!SunoClient.styles[2].contains("One clear, hummable main melody."))
+        print("Online default exploration keeps the fifth slot open")
     }
 }

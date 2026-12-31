@@ -21,6 +21,10 @@ import Foundation
         precondition(contents.isEmpty)
 
         let external = root.appending(path: "outside")
+        let unknown = root.appending(path: "acemusic")
+        try Data("another version".utf8).write(to: unknown)
+        precondition(!ACERuntime.supportsLiveSampler(unknown))
+        precondition(!ACERuntime.supportsLiveSampler(root))
         let isolated = root.appending(path: "test")
         try fm.createDirectory(at: isolated, withIntermediateDirectories: false)
         try fm.createDirectory(at: external, withIntermediateDirectories: false)

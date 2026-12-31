@@ -1,4 +1,4 @@
-// swiftc -swift-version 5 -target arm64-apple-macosx14.0 native/{ModelDownload.swift,tools/DownloadCheck.swift} -o /tmp/SuitingDownloadCheck
+// swiftc -DSILENT_UI_TEST -swift-version 5 -target arm64-apple-macosx14.0 native/{ModelDownload.swift,tools/DownloadCheck.swift} -o /tmp/SuitingDownloadCheck
 // Optional --live fetches only the 1,304-byte config.json via hf-mirror.com.
 import Foundation
 import CryptoKit
@@ -134,6 +134,136 @@ private final class MockHTTP: URLProtocol, @unchecked Sendable {
         do { try await task.value; fatalError("cancel ignored") } catch is CancellationError {}
         precondition(target.existingBytes() == MockHTTP.prefix && !target.isInstalled())
     }
+    #if SILENT_UI_TEST
+    static func reuse(_ base: URL, sha: String) async throws {
+        let fm = FileManager.default
+        let size = Int64(MockHTTP.payload.count)
+        let weight = ModelDownload.File("runtime/model.safetensors", size, sha)
+        let license = ModelDownload.File("LICENSE", size, sha)
+        let source = base.appending(path: "selected")
+        let origin = source.appending(path: weight.name)
+        let oldPartial = origin.appendingPathExtension("part")
+        func package(_ name: String) -> ModelDownload {
+            ModelDownload(root: base.appending(path: name), testFiles: [weight, license], transport: MockHTTP.self)
+        }
+        func rejected(_ target: ModelDownload, from folder: URL, _ message: String = "", line: Int = #line) async {
+            do {
+                _ = try await target.reuseExistingFiles(from: folder) { _,_ in }
+                fatalError("unexpected reuse at \(line)")
+            } catch {
+                precondition(message.isEmpty || error.localizedDescription.contains(message), "\(line) \(error)")
+            }
+        }
+        func checkBytes(_ url: URL, _ expected: Data, line: Int = #line) throws {
+            let bytes = try Data(contentsOf: url)
+            precondition(bytes == expected, "file changed at \(line)")
+        }
+        try fm.createDirectory(at: origin.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try MockHTTP.payload.write(to: origin)
+        // Official downloaders can leave an extra hard link with a .part suffix.
+        try fm.linkItem(at: origin, to: oldPartial)
+        let target = package("imported")
+        let final = target.root.appending(path: weight.name)
+        MockHTTP.respond(.success)
+        let reused = try await target.reuseExistingFiles(from: source) { _,_ in }
+        precondition(reused == size && target.existingBytes() == size && !target.isInstalled())
+        precondition(!fm.fileExists(atPath: final.appendingPathExtension("part").path))
+        var original = stat(), copy = stat()
+        precondition(lstat(origin.path, &original) == 0 && lstat(final.path, &copy) == 0)
+        precondition(original.st_nlink == 2 && copy.st_nlink == 1 && original.st_ino != copy.st_ino)
+        let again = try await target.reuseExistingFiles(from: source) { _,_ in }
+        precondition(again == 0 && MockHTTP.requests.isEmpty)
+        let bad = Data(repeating: 12, count: Int(size))
+        let writer = try FileHandle(forWritingTo: origin)
+        try writer.write(contentsOf: bad)
+        try writer.close()
+        try checkBytes(final, MockHTTP.payload)
+        try checkBytes(oldPartial, bad)
+        let corrupt = package("corrupt-source")
+        await rejected(corrupt, from: source, "不匹配")
+        precondition(corrupt.existingBytes() == 0 && !corrupt.isInstalled())
+        let names = try fm.contentsOfDirectory(atPath: corrupt.root.appending(path: "runtime").path)
+        precondition(!names.contains { $0.hasPrefix(".suiting-reuse-") })
+        try MockHTTP.payload.write(to: origin)
+        let none = base.appending(path: "metadata")
+        try fm.createDirectory(at: none, withIntermediateDirectories: true)
+        try MockHTTP.payload.write(to: none.appending(path: "LICENSE"))
+        await rejected(package("nothing"), from: none, "没有找到")
+        await rejected(package("selected"), from: source, "互相包含")
+        await rejected(package("selected/nested"), from: source, "互相包含")
+        await rejected(ModelDownload(root: base, testFiles: [weight], transport: MockHTTP.self),
+                       from: source, "互相包含")
+        let link = base.appending(path: "link")
+        try fm.createSymbolicLink(at: link, withDestinationURL: source)
+        await rejected(package("link-out"), from: link)
+        await rejected(package("link/escaped"), from: source)
+        let tree = base.appending(path: "tree")
+        try fm.createDirectory(at: tree, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: tree.appending(path: "runtime"),
+                                  withDestinationURL: origin.deletingLastPathComponent())
+        await rejected(package("through-link"), from: tree)
+        let alias = none.appending(path: weight.name)
+        try fm.createDirectory(at: alias.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: alias, withDestinationURL: origin)
+        await rejected(package("leaf-link"), from: none)
+        precondition(!fm.fileExists(atPath: source.appending(path: "nested").path))
+        precondition(!fm.fileExists(atPath: source.appending(path: "escaped").path))
+        let conflict = package("conflict")
+        let existing = conflict.root.appending(path: weight.name)
+        try fm.createDirectory(at: existing.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try bad.write(to: existing)
+        await rejected(conflict, from: source, "保留原文件")
+        try checkBytes(existing, bad)
+        let low = package("space")
+        let saved = ModelDownload.reserve
+        ModelDownload.reserve = Int64.max / 2
+        await rejected(low, from: source, "还需")
+        ModelDownload.reserve = saved
+        precondition(low.existingBytes() == 0 && !low.isInstalled())
+        let cancelled = package("cancel")
+        let stop = Task {
+            try await cancelled.reuseExistingFiles(from: source) { _,_ in
+                withUnsafeCurrentTask { $0?.cancel() }
+            }
+        }
+        do { _ = try await stop.value; fatalError("reuse ignored cancellation") } catch is CancellationError {}
+        precondition(cancelled.existingBytes() == 0 && MockHTTP.requests.isEmpty)
+        // Only an explicit install is allowed to fetch the missing static file.
+        try await target.install { _,_ in }
+        try await target.verifyInstallation()
+        precondition(target.isInstalled() && MockHTTP.requests == [0])
+        let paused = package("paused")
+        MockHTTP.respond(.hang)
+        let task = Task { try await paused.install { _,_ in } }
+        defer { task.cancel() }
+        try await until { paused.existingBytes() == MockHTTP.prefix }
+        await rejected(paused, from: source, "另一个任务")
+        task.cancel()
+        do { try await task.value; fatalError("download ignored cancellation") } catch is CancellationError {}
+        MockHTTP.respond(.success)
+        let resumed = try await paused.reuseExistingFiles(from: source) { _,_ in }
+        precondition(resumed == size && paused.existingBytes() == size && MockHTTP.requests.isEmpty)
+        let partial = paused.root.appending(path: "runtime").appending(path: weight.partial)
+        try checkBytes(partial, Data(MockHTTP.payload.prefix(MockHTTP.prefix)))
+        try checkBytes(origin, MockHTTP.payload)
+        print("PASS read-only APFS reuse, independent clone, digest, overlap, links, no network, reserve, locks, cancellation, partial and explicit completion")
+    }
+
+    // Exercise the actual preflight without filling any volume or touching the user's models.
+    static func checkInsufficientSpace(_ target: ModelDownload, partial: Int) async throws {
+        let reserve = ModelDownload.reserve
+        defer { ModelDownload.reserve = reserve }
+        ModelDownload.reserve = Int64.max / 2
+        MockHTTP.respond(.success)
+        do {
+            try await target.install { _,_ in }
+            fatalError("low space did not stop transfer")
+        } catch let space as DownloadSpace {
+            precondition(space.insufficient && space.remaining == Int64(MockHTTP.payload.count - partial))
+            precondition(MockHTTP.requests.isEmpty && target.existingBytes() == partial && !target.isInstalled())
+        }
+    }
+    #endif
     static func main() async throws {
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent("Suiting-test-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: temp) }
@@ -148,7 +278,25 @@ private final class MockHTTP: URLProtocol, @unchecked Sendable {
         precondition(ModelDownload.manifest.count == 22)
         precondition(ModelDownload.manifest.filter { $0.name.contains("/") }.count == 19)
         let target = test("resume")
+        #if SILENT_UI_TEST
+        let originalReserve = ModelDownload.reserve
+        precondition(originalReserve == 2_500_000_000)
+        let needed = originalReserve + Int64(fixture.count)
+        precondition(DownloadSpace(remaining: Int64(fixture.count), available: needed - 1).insufficient)
+        precondition(!DownloadSpace(remaining: Int64(fixture.count), available: needed).insufficient)
+        defer { ModelDownload.reserve = originalReserve }
+        try await checkInsufficientSpace(target, partial: 0)
+        // Only the 256 KiB in-process HTTP fixtures use a smaller safety margin.
+        if let free = ModelVolume.read(at: temp)?.available, free < originalReserve + 16_000_000 {
+            ModelDownload.reserve = 16_000_000
+        }
+        try await reuse(temp.appending(path: "reuse"), sha: sha)
+        #endif
         try await interrupt(target)
+        #if SILENT_UI_TEST
+        try await checkInsufficientSpace(target, partial: MockHTTP.prefix)
+        print("2.5 GB boundary, no request on shortage and preserved partial download passed")
+        #endif
         MockHTTP.respond(.badRange)
         let invalid = try await reportedError(target)
         precondition(invalid.contains("范围无效") && target.existingBytes() == MockHTTP.prefix)
@@ -160,6 +308,22 @@ private final class MockHTTP: URLProtocol, @unchecked Sendable {
         precondition(result == fixture)
         try await target.install { _,_ in }
         precondition(MockHTTP.requests == [MockHTTP.prefix])
+        try await target.verifyInstallation()
+        var edited = fixture
+        edited[0] ^= 1
+        let installedFile = target.root.appendingPathComponent(name)
+        try edited.write(to: installedFile)
+        do {
+            try await target.verifyInstallation()
+            fatalError("same-size edit reached inference")
+        } catch {
+            precondition(error.localizedDescription.contains(name) && error.localizedDescription.contains("重新下载"))
+        }
+        let preserved = try Data(contentsOf: installedFile)
+        precondition(preserved == edited && MockHTTP.requests == [MockHTTP.prefix])
+        try fixture.write(to: installedFile)
+        try await target.verifyInstallation()
+        print("Pre-launch digest rejected a same-size edit without overwriting it, restored file passed")
         try Data([1]).write(to: target.root.appendingPathComponent(name))
         precondition(!target.isInstalled() && !target.hasRuntimeFiles())
         print("Cancellation, concurrent install, invalid range, resume and installed state passed")
@@ -195,6 +359,9 @@ private final class MockHTTP: URLProtocol, @unchecked Sendable {
         precondition(MockHTTP.requests.isEmpty)
         print("Foreign target, traversal and symlink protection passed")
         try await sharedDirectory(temp, sha: sha)
+        #if SILENT_UI_TEST
+        ModelDownload.reserve = originalReserve
+        #endif
         if CommandLine.arguments.contains("--live") {
             let config = ModelDownload.manifest.first { $0.name == "config.json" }!
             precondition(config.size == 1304)

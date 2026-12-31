@@ -8,7 +8,11 @@ import Foundation
 /// depending on network speed or arbitrary sleeps. Each leaf has a distinct payload.
 private final class TransferHTTP: URLProtocol, @unchecked Sendable {
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var requests = [String: [Int]]()
+    private struct Attempt {
+        let offset: Int
+        let status: Int
+    }
+    nonisolated(unsafe) private static var requests = [String: [Attempt]]()
     nonisolated(unsafe) private static var held = [String: TransferHTTP]()
     private var tail = Data()
     private var name: String { request.url!.lastPathComponent }
@@ -17,8 +21,14 @@ private final class TransferHTTP: URLProtocol, @unchecked Sendable {
         Data(repeating: leaf.utf8.first!, count: leaf == "shared.bin" ? 512 : 256 * 1024)
     }
 
-    static func offsets(_ leaf: String) -> [Int] { lock.withLock { requests[leaf] ?? [] } }
+    static func offsets(_ leaf: String) -> [Int] { lock.withLock { requests[leaf]?.map(\.offset) ?? [] } }
     static func waiting(_ leaf: String) -> Bool { lock.withLock { held[leaf] != nil } }
+    static func describe(_ leaf: String) -> String {
+        lock.withLock {
+            let attempts = (requests[leaf] ?? []).map { "\($0.offset) -> HTTP \($0.status)" }
+            return "\(leaf) transfers=\(attempts) held=\(held[leaf] != nil)"
+        }
+    }
     static func finish(_ leaf: String) {
         let transfer = lock.withLock { held.removeValue(forKey: leaf) }!
         transfer.client?.urlProtocol(transfer, didLoad: transfer.tail)
@@ -40,11 +50,13 @@ private final class TransferHTTP: URLProtocol, @unchecked Sendable {
         let offset = Int(value.dropFirst(6).dropLast())!
         let body = Self.bytes(name)
         precondition(value == "bytes=\(offset)-" && offset >= 0 && offset < body.count)
-        let firstFailure = Self.lock.withLock {
-            Self.requests[name, default: []].append(offset)
-            return name == "sft.bin" && Self.requests[name]!.count == 1
+        let status = Self.lock.withLock {
+            let firstFailure = name == "sft.bin" && Self.requests[name] == nil
+            let status = firstFailure ? 422 : offset > 0 ? 206 : 200
+            Self.requests[name, default: []].append(Attempt(offset: offset, status: status))
+            return status
         }
-        let status = firstFailure ? 422 : offset > 0 ? 206 : 200
+        let firstFailure = status == 422
         var headers = ["Content-Length": String(firstFailure ? 0 : body.count - offset)]
         if status == 206 { headers["Content-Range"] = "bytes \(offset)-\(body.count-1)/\(body.count)" }
         let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
@@ -75,7 +87,37 @@ private final class TransferHTTP: URLProtocol, @unchecked Sendable {
             if predicate() { return }
             try await Task.sleep(for: .milliseconds(20))
         }
+        print("Timed out waiting for transfer or service state at line", line)
         throw Failure(line: line)
+    }
+
+    // The picker uses a simulated volume. ModelDownload independently checks
+    // real free space on its open descriptors before issuing even a mock GET.
+    // Sample without mutating the inventory, and never infer a transfer error
+    // from a later disk reading alone.
+    private static func diagnose(_ store: GeneratorStore, root: URL,
+                                 pickerBytes: Int64, initialVolume: ModelVolume?) {
+        let actual = ModelVolume.read(at: root)
+        print("Capacity (bytes) picker=\(pickerBytes) reserve=\(ModelDownload.reserve)",
+              "volumeAtStart=\(initialVolume.map { String($0.available) } ?? "unknown")",
+              "volumeNow=\(actual.map { String($0.available) } ?? "unknown")")
+        print("Selected", store.selected.rawValue, "pending", store.pending.map(\.rawValue),
+              "connected", store.connected, "starting", store.starting)
+        for model in [LocalModel.flash, .turbo, .sft] {
+            guard let package = store.inventory.packages[model] else { continue }
+            let saved = package.existingBytes()
+            let remaining = max(0, package.allBytes - saved)
+            let issue = store.downloadIssue(for: model) ?? "none"
+            print(model.rawValue, "active=\(store.isDownloading(model)) available=\(store.available(model))",
+                  "saved=\(saved)/\(package.allBytes) progress=\(store.progress(for: model)) issue=\(issue)")
+            if store.pending.contains(model), let actual {
+                let space = DownloadSpace(remaining: remaining, available: actual.available)
+                print("  Current installer check required=\(space.required) insufficient=\(space.insufficient)")
+            }
+        }
+        for leaf in ["shared.bin", "flash.bin", "turbo.bin", "sft.bin"] {
+            print("Mock", TransferHTTP.describe(leaf))
+        }
     }
 
     static func main() async {
@@ -103,21 +145,48 @@ private final class TransferHTTP: URLProtocol, @unchecked Sendable {
                 [file("step15/vae/shared.bin"), file("step15/acestep-v15-\(model.rawValue)/\(model.rawValue).bin")]
             return ModelDownload(root: folder, testFiles: files, transport: TransferHTTP.self, revision: model.rawValue)
         }
+        let originalReserve = ModelDownload.reserve
+        try check(originalReserve == 2_500_000_000)
+        // Use a fixed reserve for these three tiny URLProtocol fixtures.
+        // A moving host watermark minus 1 MB can make other builds look like
+        // an out-of-space failure during a resume. The picker still has its
+        // own injected volume, including exact insufficient/sufficient cases.
+        #if SILENT_UI_TEST
+        defer { ModelDownload.reserve = originalReserve }
+        ModelDownload.reserve = 16_000_000
+        #endif
         let flash = package(.flash), turbo = package(.turbo), sft = package(.sft)
+        var available = ModelDownload.reserve
         func make() -> GeneratorStore {
-            let inventory = ModelInventory(packages: [.flash: flash, .turbo: turbo, .sft: sft])
+            let inventory = ModelInventory(packages: [.flash: flash, .turbo: turbo, .sft: sft]) { _ in
+                ModelVolume(device: 1, available: available)
+            }
             return GeneratorStore(root: root, preferences: prefs, memory: ListeningMemory(root: root),
                                   externalPort: live ? 23765 : 0, inventory: inventory, runtimeBase: root)
         }
         let store = make()
-        defer { store.shutdown() }
+        let initialVolume = ModelVolume.read(at: root)
+        var current = store
+        var passed = false
+        defer {
+            if !passed { diagnose(current, root: root, pickerBytes: available, initialVolume: initialVolume) }
+            current.shutdown()
+        }
         await store.bootstrap()
         try check(store.choosing && !store.gettingFiles)
         if live { try check(store.externalReady(.flash)) }
-        store.skipChoice()
-        var bundle = ModelChoice(.turbo)
-        if !live { bundle.toggle(.flash) }
+        var bundle = ModelChoice(.flash)
+        bundle.select(.turbo, multiple: false)
+        if !live { bundle.select(.flash, multiple: true) }
+        try check(!store.choose(bundle) && store.choosing && !store.gettingFiles)
+        available += store.downloadSize(bundle.ordered) - 1
+        try check(!store.choose(bundle) && store.choosing && !store.gettingFiles)
+        try check(TransferHTTP.offsets("turbo.bin").isEmpty && TransferHTTP.offsets("flash.bin").isEmpty)
+        available += 1
+        // No refresh in between. The click itself has to re-check capacity.
         try check(store.choose(bundle))
+        try check(!store.choosing && store.selected == .turbo && store.isDownloading(.turbo))
+        print("First-launch download accepted immediately after simulated picker capacity recovered.")
         try await wait {
             store.progress(for: .turbo) > 0.24 && TransferHTTP.waiting("turbo.bin") &&
                 (live || (store.progress(for: .flash) > 0 && TransferHTTP.waiting("flash.bin")))
@@ -127,8 +196,20 @@ private final class TransferHTTP: URLProtocol, @unchecked Sendable {
             try check(Set(store.pending) == [.flash, .turbo])
             store.download(.flash)
         }
+        available = ModelDownload.reserve
+        let quota = NSError(domain: NSCocoaErrorDomain, code: NSFileWriteOutOfSpaceError,
+                            userInfo: [NSUnderlyingErrorKey: POSIXError(.EDQUOT)])
+        try check(GeneratorStore.writeLimit(quota) == .quota)
+        try check(GeneratorStore.writeLimit(POSIXError(.ENOSPC)) == .space)
+        try check(GeneratorStore.writeLimit(POSIXError(.EACCES)) == nil)
         store.download(.sft)
+        try check(!store.isDownloading(.sft) && store.needsSpaceRefresh && TransferHTTP.offsets("sft.bin").isEmpty)
+        try check(store.isDownloading(.turbo))
+        available += 1_000_000
+        store.download(.sft)
+        try check(!store.needsSpaceRefresh)
         try await wait { !store.isDownloading(.sft) && store.downloadIssue(for: .sft) != nil }
+        try check(TransferHTTP.offsets("sft.bin") == [0] && store.downloadIssue(for: .sft)?.contains("HTTP 422") == true)
         try check(store.downloadIssue(for: .flash) == nil && store.downloadIssue(for: .turbo) == nil)
         try check(store.isDownloading(.turbo) && (live || store.isDownloading(.flash)))
         store.resumeDownload(.sft)
@@ -166,7 +247,7 @@ private final class TransferHTTP: URLProtocol, @unchecked Sendable {
         store.shutdown()
 
         let reopened = make()
-        defer { reopened.shutdown() }
+        current = reopened
         await reopened.bootstrap()
         try check(!reopened.gettingFiles && Set(reopened.pending) == [.turbo, .sft])
         try check(reopened.available(.flash))
@@ -187,6 +268,7 @@ private final class TransferHTTP: URLProtocol, @unchecked Sendable {
         try check(TransferHTTP.offsets("shared.bin") == [0])
         try check(reopened.selected == selected && reopened.client == active && !reopened.starting)
         try check(!fm.fileExists(atPath: root.appending(path: "Runtime").path))
+        passed = true
         print("Individual pause, restart, exact HTTP ranges, shared file reuse and unchanged playback source passed.")
     }
 }

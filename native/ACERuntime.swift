@@ -71,6 +71,19 @@ enum ACERuntime {
         return try await installManaged(in: base)
     }
 
+    // An installed CLI may predate the tested Flash sampler. Use the pinned
+    // binary's actual bytes, never its filename or an external server's port.
+    static func supportsLiveSampler(_ executable: URL) -> Bool {
+        guard executable.isFileURL, let cli = assets.first(where: { $0.name == "acemusic" }) else { return false }
+        let fd = open(executable.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
+        guard fd >= 0 else { return false }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { return false }
+        return (try? matches(handle, cli)) == true
+    }
+
     /// These changes apply only to the child process running the private CLI.
     static func configure(_ env: inout [String: String], for executable: URL, in base: URL) {
         let dir = folder(in: base)

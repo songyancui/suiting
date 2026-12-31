@@ -35,9 +35,15 @@ Suiting is a SwiftUI music player that runs generative models on your Mac. While
 - **Free on your Mac.** Local generation and listening are free. Optional online services require separate authorization and may use account credits.
 - **Uniquely yours.** Try two directions for a guitar passage. Let the piano take the lead, or ask for strings to join the accompaniment.
 
+## 0.13.7 public preview
+
+- **Change the voice.** Try “英文女声，96 BPM” (female vocals in English at 96 BPM), then “改成男声” (switch to male vocals). Recent replays and skips can change the suggested genre while preserving the requested voice and timing. A named genre still takes priority.
+- **Keep listening.** Suitable tracks already on your Mac can play while the next one is prepared. LIVE can still pause if the queue runs out. You can correct a preference in your profile or choose “仅本次” for a session-only request.
+- **Play saved favorites offline.** Once a local recording has been saved, you can replay the original from Favorites. Check pending saves before quitting if disk space is low.
+
 ## Build from source
 
-> **[Mac preview and setup guide](https://freemusicai.net/en.html#install)**　Version 0.13.3 (build 18) has an ad hoc signature and no Apple notarization. Gatekeeper rejected it during testing. Full acceptance testing is incomplete. Review the risks and verify the source and SHA-256 before opening. GitHub’s Download ZIP contains source code. The Skill archive contains only assistant tools.
+> **[Mac preview and setup guide](https://freemusicai.net/en.html#install)**　Version 0.13.7 (build 22) has an ad hoc signature and no Apple notarization. Gatekeeper rejected it during testing. Full acceptance testing is incomplete. Review the risks and verify the source and SHA-256 before opening. GitHub’s Download ZIP contains source code. The Skill archive contains only assistant tools.
 
 Use a Mac with Apple silicon and macOS 14 or later. You need Apple developer tools with Swift, the macOS SDK and `iconutil`. No model is required to build the player. Start in a clean directory because the script writes `随听.app` at the repository root.
 
@@ -73,7 +79,7 @@ The [local packaging script](native/package.sh) creates a test ZIP and refuses t
 
 Models install separately from the player. Turbo and SFT share files and use about 12.50 GB together. Allow 2.5 GB of free space beyond the download and extra room for runtime components. You can download multiple models in Settings while listening and switch when ready.
 
-**LIVE playback**　The player queues complete tracks while you listen. You can seek, skip or press <kbd>⌘ L</kbd> to change the direction of the next song. If the queue runs out, playback pauses and resumes as soon as five seconds of music are ready. ACE returns whole tracks, so the wait can be longer. Press Pause while waiting to cancel automatic playback.
+**LIVE playback**　The player queues complete tracks while you listen. You can seek, skip or press <kbd>⌘ L</kbd> to change the direction of the next song. If the queue runs out, playback pauses and resumes as soon as five seconds of music are ready. Compatible local Flash sessions can start from a streamed preview. Wait times vary with generation speed and the available tracks. Press Pause while waiting to cancel automatic playback.
 
 **Upgrading**　If your previous model is unavailable, pick another or choose 先试听 (Preview). No replacement model starts or downloads automatically. Saved music, model files and paused ACE downloads stay on disk.
 

@@ -2,12 +2,131 @@ import Foundation
 import CryptoKit
 import Darwin
 
+/// A user-requested download can use space macOS expects to reclaim. Do not
+/// add this estimate to the immediately free bytes; the two figures overlap.
+struct ModelVolume {
+    let device: dev_t
+    let available: Int64
+    let immediate: Int64
+    let name: String?
+
+    init(device: dev_t, available: Int64, immediate: Int64? = nil, name: String? = nil) {
+        self.device = device
+        self.available = available
+        self.immediate = immediate ?? available
+        self.name = name
+    }
+
+    static func capacity(immediate: Int64, important: Int64?) -> Int64 {
+        max(immediate, important ?? 0)
+    }
+
+    private static func important(at path: String) -> Int64? {
+        // A fresh URL avoids reusing cached resource values after a retry.
+        let url = URL(fileURLWithPath: path)
+        return try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+            .volumeAvailableCapacityForImportantUsage
+    }
+
+    private static func existingParent(of destination: URL) -> (url: URL, device: dev_t)? {
+        // The model folder usually does not exist on first launch. Never
+        // create it just to display the picker.
+        guard destination.isFileURL else { return nil }
+        var url = destination.standardizedFileURL
+        var info = stat()
+        while stat(url.path, &info) != 0 {
+            guard errno == ENOENT, url.path != "/" else { return nil }
+            url.deleteLastPathComponent()
+        }
+        return (url, info.st_dev)
+    }
+
+    private static func freeBytes(_ url: URL) -> Int64? {
+        var stats = statfs()
+        guard statfs(url.path, &stats) == 0 else { return nil }
+        return Int64(stats.f_bavail) * Int64(stats.f_bsize)
+    }
+
+    static func immediate(at destination: URL) -> Int64? {
+        guard let parent = existingParent(of: destination) else { return nil }
+        return freeBytes(parent.url)
+    }
+
+    static func read(at destination: URL) -> ModelVolume? {
+        guard let (url, device) = existingParent(of: destination), let free = freeBytes(url) else { return nil }
+        let label = try? url.resourceValues(forKeys: [.volumeLocalizedNameKey]).volumeLocalizedName
+        return ModelVolume(device: device, available: capacity(immediate: free, important: important(at: url.path)),
+                           immediate: free, name: label)
+    }
+
+    static func available(on fd: Int32, required: Int64) throws -> Int64 {
+        var stats = statfs()
+        guard fstatfs(fd, &stats) == 0 else { throw ioError() }
+        let free = Int64(stats.f_bavail) * Int64(stats.f_bsize)
+        // Most 32 MiB checkpoints need only the cheap descriptor lookup.
+        guard free < required else { return free }
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN))
+        guard fcntl(fd, F_GETPATH, &buffer) == 0 else { return free }
+        return capacity(immediate: free, important: important(at: String(cString: buffer)))
+    }
+}
+
+struct DownloadSpace: LocalizedError {
+    let remaining: Int64
+    let available: Int64
+    var immediate: Int64?
+    var volumeName: String?
+    var alreadyQueued: Int64 = 0
+    var required: Int64 { remaining > 0 ? remaining + ModelDownload.reserve : 0 }
+    var insufficient: Bool { available < required }
+    // Decimal units match macOS Storage. Small model manifests can be
+    // just a few KiB after importing previously downloaded weights.
+    static func size(_ bytes: Int64) -> String {
+        if bytes > 0 && bytes < 1_000 { return "\(bytes) B" }
+        if bytes > 0 && bytes < 1_000_000 { return String(format: "%.1f KB", Double(bytes) / 1e3) }
+        if bytes > 0 && bytes < 100_000_000 { return String(format: "%.1f MB", Double(bytes) / 1e6) }
+        return String(format: "%.2f GB", Double(bytes) / 1e9)
+    }
+    var deficit: String {
+        let bytes = max(0, required - available)
+        if bytes < 100_000_000 { return Self.size(bytes) }
+        return String(format: "%.2f GB", ceil(Double(bytes) / 1e7) / 100)
+    }
+    // A few missing bytes can round to two identical GB figures. Keep
+    // compact units in the row and show exact counts in the breakdown.
+    var roundedTie: Bool { insufficient && Self.size(required) == Self.size(available) }
+    var summary: String {
+        if roundedTie { return "预计可用空间比所需少 \(deficit)" }
+        return "共需 \(Self.size(required)) · 预计可用 \(Self.size(available))"
+    }
+    var explanation: String {
+        var rows = [volumeName ?? "模型所在磁盘"]
+        if let immediate { rows.append("当前空闲  " + Self.size(immediate)) }
+        rows.append("系统预计可用  " + (roundedTie ? "\(available) B" : Self.size(available)))
+        if alreadyQueued > 0 { rows.append("进行中的下载还需  " + Self.size(alreadyQueued)) }
+        rows.append("本次还需下载  " + Self.size(remaining - alreadyQueued))
+        if remaining > 0 { rows.append("随听预留  " + Self.size(ModelDownload.reserve)) }
+        rows.append("合计需要  " + (roundedTie ? "\(required) B" : Self.size(required)))
+        if insufficient { rows.append("还需腾出约 " + deficit) }
+        rows.append("\n预计可用空间包含 macOS 可能回收的部分，不能与空闲空间相加。预留只计入所需空间。同一磁盘的共享文件只算一次。")
+        return rows.joined(separator: "\n")
+    }
+    var errorDescription: String? { "磁盘空间不足，还需腾出约 \(deficit)\n\(summary)" }
+}
+
 /// Only the Apple silicon MLX bundle is installed. No repository code is executed.
 struct ModelDownload: Sendable {
     let root: URL
     static let revision = "24af681c6be59f85cca8213a898de2e0b854ea04"
     static let repository = "https://hf-mirror.com/ACE-Music/ACE-Music-V1-Flash"
+    #if SILENT_UI_TEST
+    // Offline model-transfer checks run on hosts with very different free
+    // space. The production reserve remains fixed below. A test may lower this
+    // value only to keep its tiny mock files independent of host capacity.
+    static var reserve: Int64 = 2_500_000_000
+    #else
     static let reserve: Int64 = 2_500_000_000
+    #endif
     static var totalBytes: Int64 { manifest.reduce(0) { $0 + $1.size } }
 
     struct File: Sendable {
@@ -80,11 +199,15 @@ struct ModelDownload: Sendable {
     private var stampName: String { ".suiting-installed-\(version)" }
     var allBytes: Int64 { files.reduce(0) { $0 + $1.size } }
 
-    private func folder(create: Bool) throws -> Directory {
+    private func validateManifest() throws {
         guard root.isFileURL, !version.isEmpty, version.utf8.count < 180,
               version.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "-_.".contains($0)) }),
               !files.isEmpty, files.allSatisfy(\.valid),
               Set(files.map(\.name)).count == files.count else { throw Failure.unsafe }
+    }
+
+    private func folder(create: Bool) throws -> Directory {
+        try validateManifest()
         if create { try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true) }
         return try Directory(fd: Darwin.open(root.path, O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC))
     }
@@ -93,10 +216,21 @@ struct ModelDownload: Sendable {
         inventory().values.reduce(0, +)
     }
 
-    func inventory() -> [String: Int64] {
-        guard let dir = try? folder(create: false) else { return [:] }
+    func inventory(onIssue: (String) -> Void = { _ in }) -> [String: Int64] {
+        // Missing directories are normal on first launch. A conflicting
+        // destination, however, cannot be repaired by freeing more space.
+        let dir: Directory
+        do { dir = try folder(create: false) }
+        catch let error as POSIXError where error.code == .ENOENT { return [:] }
+        catch { onIssue(error.localizedDescription); return [:] }
         return files.reduce(into: [:]) { result, file in
-            result[file.name] = (try? dir.parent(of: file, create: false).count(file)) ?? 0
+            do {
+                result[file.name] = try dir.parent(of: file, create: false).count(file, checkOrigin: true)
+            } catch let error as POSIXError where error.code == .ENOENT {
+                // A missing subfolder or a sibling completing an atomic rename.
+            } catch {
+                onIssue(error.localizedDescription)
+            }
         }
     }
 
@@ -112,6 +246,7 @@ struct ModelDownload: Sendable {
         }
     }
 
+    /// Cheap inventory check for the picker. Only verifyInstallation authorizes local inference.
     func isInstalled() -> Bool {
         do {
             let dir = try folder(create: false)
@@ -122,6 +257,96 @@ struct ModelDownload: Sendable {
             }
             return true
         } catch { return false }
+    }
+
+    /// Recheck the content on the generic executor, not on every UI refresh.
+    /// A valid installation stamp cannot detect later edits of the same length.
+    func verifyInstallation() async throws {
+        try Task.checkCancellation()
+        let dir = try folder(create: false)
+        guard try dir.stamped(stampName, data: stamp) else { throw Failure.unsafe }
+        for file in files {
+            try Task.checkCancellation()
+            try Self.verify(file, in: dir.parent(of: file, create: false))
+        }
+    }
+
+    private static func verify(_ file: File, in parent: Directory) throws {
+        let handle = try parent.openFile(file.leaf)
+        defer { try? handle.close() }
+        guard try matches(handle, file) else { throw Failure.conflict(file.name) }
+    }
+
+    /// Import only files explicitly selected by the listener. A same-volume
+    /// clone gives the app independent inodes without copying large weights.
+    /// This does not download anything, write an installation stamp or touch
+    /// source files. The normal installer must still verify the entire package.
+    func reuseExistingFiles(from source: URL,
+                            progress: @escaping @Sendable (Int64, String) -> Void) async throws -> Int64 {
+        try Task.checkCancellation()
+        try validateManifest()
+        let origin = try Directory.importPath(source)
+        var candidates = [(File, FileHandle)]()
+        defer { for (_, handle) in candidates { try? handle.close() } }
+        for file in files {
+            try Task.checkCancellation()
+            do {
+                let parent = try origin.directory.parent(of: file, create: false)
+                guard let size = try parent.size(file.leaf) else { continue }
+                guard size == file.size else { throw Failure.sourceMismatch(file.name) }
+                let handle = try parent.openFile(file.leaf)
+                guard try Directory.identity(handle.fileDescriptor).device == origin.node.device else {
+                    throw Failure.cloneUnavailable
+                }
+                candidates.append((file, handle))
+            } catch let error as POSIXError where error.code == .ENOENT {
+                continue
+            }
+        }
+        // Shared top-level metadata alone does not identify a model.
+        guard !candidates.isEmpty,
+              !files.contains(where: { $0.name.hasSuffix(".safetensors") }) ||
+                candidates.contains(where: { $0.0.name.hasSuffix(".safetensors") })
+        else { throw Failure.unmatched }
+        let dir = try Directory.importPath(root, outside: origin).directory
+        guard flock(dir.fd, LOCK_SH | LOCK_NB) == 0 else { throw Failure.busy }
+        defer { _ = flock(dir.fd, LOCK_UN) }
+        guard let lease = try dir.claim(".suiting-install-\(version).lock") else { throw Failure.busy }
+        defer { try? lease.close() }
+        var reused: Int64 = 0
+        for (file, sourceHandle) in candidates {
+            try Task.checkCancellation()
+            // Keep the existing reserve. The kernel determines the actual
+            // metadata cost and must never fall back to a full byte copy.
+            try Self.checkSpace(dir.fd, remaining: 1)
+            let parent = try dir.parent(of: file, create: true)
+            guard try Directory.identity(parent.fd).device == origin.node.device else { throw Failure.cloneUnavailable }
+            guard let lock = try parent.claim(".suiting-\(file.sha).lock") else { throw Failure.busy }
+            defer { try? lock.close() }
+            if try parent.size(file.leaf) != nil {
+                try Self.verify(file, in: parent)
+                continue
+            }
+            progress(reused, "校验 \(file.name)")
+            try Task.checkCancellation()
+            let temp = ".suiting-reuse-" + UUID().uuidString
+            guard fclonefileat(sourceHandle.fileDescriptor, parent.fd, temp, UInt32(CLONE_NOOWNERCOPY)) == 0 else {
+                if errno == EXDEV || errno == ENOTSUP || errno == ENOSYS { throw Failure.cloneUnavailable }
+                throw ioError()
+            }
+            let snapshot = try parent.openFile(temp)
+            defer {
+                if parent.owns(temp, handle: snapshot) { _ = unlinkat(parent.fd, temp, 0) }
+                try? snapshot.close()
+            }
+            // Verify the snapshot to be published, not a mutable source path.
+            guard try Self.matches(snapshot, file) else { throw Failure.sourceMismatch(file.name) }
+            try Task.checkCancellation()
+            try parent.commit(temp, as: file.leaf, handle: snapshot)
+            reused += file.size
+            progress(reused, "已复用 \(file.name)")
+        }
+        return reused
     }
 
     func install(progress: @escaping @Sendable (Int64, String) -> Void) async throws {
@@ -144,9 +369,7 @@ struct ModelDownload: Sendable {
         try Self.checkSpace(dir.fd, remaining: total - received())
         func verify(_ file: File, _ parent: Directory) throws {
             progress(try received(), "校验 \(file.name)")
-            let handle = try parent.openFile(file.leaf)
-            defer { try? handle.close() }
-            guard try Self.matches(handle, file) else { throw Failure.conflict(file.name) }
+            try Self.verify(file, in: parent)
         }
         // Validate existing files first so a foreign file never gets replaced or triggers a large download.
         var jobs: [(File, Directory)] = []
@@ -243,18 +466,18 @@ struct ModelDownload: Sendable {
     }
 
     fileprivate static func checkSpace(_ fd: Int32, remaining: Int64) throws {
-        var stats = statfs()
-        guard fstatfs(fd, &stats) == 0 else { throw ioError() }
-        guard Int64(stats.f_bavail) * Int64(stats.f_bsize) >= remaining + reserve else {
-            throw Failure.space(remaining + reserve)
-        }
+        guard remaining > 0 else { return }
+        let free = try ModelVolume.available(on: fd, required: remaining + reserve)
+        let space = DownloadSpace(remaining: remaining, available: free)
+        if space.insufficient { throw space }
     }
 }
 
 private func ioError() -> Error { POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
 
 private enum Failure: LocalizedError {
-    case busy, unsafe, space(Int64), conflict(String), digest(String), http(Int, String), invalid, interrupted
+    case busy, unsafe, conflict(String), digest(String), http(Int, String), invalid, interrupted
+    case unmatched, sourceMismatch(String), cloneUnavailable, overlappingFolders
     var retry: Bool {
         switch self {
         case .http(let code, _): return [403, 404, 408, 429].contains(code) || code >= 500
@@ -265,9 +488,12 @@ private enum Failure: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .busy: return "另一个任务正在下载该模型。"
+        case .unmatched: return "没有找到匹配的模型文件，请选择已有模型的根目录。"
+        case .sourceMismatch(let path): return "所选文件与当前版本不匹配，未复用 \(path)。"
+        case .cloneUnavailable: return "复用需要同一磁盘卷且支持文件克隆，请选择与随听模型目录同卷的文件夹。"
+        case .overlappingFolders: return "所选文件夹与随听模型目录不能相同或互相包含。"
         case .unsafe: return "模型目录或临时文件异常，未覆盖已有文件。"
-        case .space(let need): return String(format: "磁盘空间不足，需约 %.2f GB 可用空间，含 2.5 GB 预留。", Double(need) / 1e9)
-        case .conflict(let path): return "已有文件与模型不符，已保留原文件：\(path)"
+        case .conflict(let path): return "校验失败，已保留原文件。请在访达中移走 \(path) 后重新下载。"
         case .digest(let path): return "校验失败，请重试下载：\(path)"
         case .http(let code, let path): return "模型下载返回 HTTP \(code)：\(path)"
         case .invalid: return "镜像返回的下载地址或数据范围无效。"
@@ -285,6 +511,53 @@ private final class Directory: Sendable {
         self.fd = fd
     }
     deinit { _ = Darwin.close(fd) }
+
+    struct Node: Hashable {
+        let device: dev_t
+        let inode: ino_t
+    }
+    static func identity(_ fd: Int32) throws -> Node {
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { throw ioError() }
+        return Node(device: info.st_dev, inode: info.st_ino)
+    }
+    struct Location {
+        let directory: Directory
+        let node: Node
+        let ancestors: Set<Node>
+    }
+
+    // Walk both roots from held descriptors. Refuse ancestor symlinks, aliases
+    // and overlapping trees before creating a destination inside the source.
+    static func importPath(_ url: URL, outside source: Location? = nil) throws -> Location {
+        guard url.isFileURL, url.host?.isEmpty != false, !url.path.utf8.contains(0) else { throw Failure.unsafe }
+        var parts = url.path.split(separator: "/")
+        guard !parts.isEmpty, !parts.contains(".."), !parts.contains(".") else { throw Failure.unsafe }
+        // macOS spells the system temp directory as both /var and /private/var.
+        if parts.first == "var" || parts.first == "tmp" { parts.insert("private", at: 0) }
+        let flags = O_DIRECTORY | O_RDONLY | O_NOFOLLOW | O_CLOEXEC
+        var dir = try Directory(fd: Darwin.open("/", flags))
+        var ancestors = Set<Node>()
+        for part in parts {
+            let current = try identity(dir.fd)
+            if current == source?.node { throw Failure.overlappingFolders }
+            ancestors.insert(current)
+            let name = String(part)
+            var next = openat(dir.fd, name, flags)
+            if next < 0, errno == ENOENT, let source {
+                guard current.device == source.node.device else { throw Failure.cloneUnavailable }
+                if mkdirat(dir.fd, name, 0o700) != 0 && errno != EEXIST { throw ioError() }
+                next = openat(dir.fd, name, flags)
+            }
+            dir = try Directory(fd: next)
+        }
+        let node = try identity(dir.fd)
+        if let source {
+            guard node.device == source.node.device else { throw Failure.cloneUnavailable }
+            guard node != source.node, !source.ancestors.contains(node) else { throw Failure.overlappingFolders }
+        }
+        return Location(directory: dir, node: node, ancestors: ancestors)
+    }
 
     func parent(of file: ModelDownload.File, create: Bool) throws -> Directory {
         var current = self
@@ -334,28 +607,33 @@ private final class Directory: Sendable {
         return nil
     }
 
+    private static let partialTag = "local.suiting.flash-part"
+    private func checkPartial(_ handle: FileHandle, file: ModelDownload.File) throws {
+        let id = Array(file.sha.utf8)
+        var bytes = [UInt8](repeating: 0, count: id.count)
+        guard fgetxattr(handle.fileDescriptor, Self.partialTag, &bytes, bytes.count, 0, 0) == id.count,
+              bytes == id else { throw Failure.unsafe }
+    }
+
     // Only the app's staging files are writable. A coincidentally matching filename
     // without our extended attribute is a conflict, never a candidate for truncation.
     func partial(_ file: ModelDownload.File) throws -> FileHandle {
         let fresh = try size(file.partial) == nil
         let handle = try openFile(file.partial, flags: fresh ? O_RDWR | O_CREAT | O_EXCL : O_RDWR)
-        let tag = "local.suiting.flash-part"
-        let id = Array(file.sha.utf8)
         if fresh {
-            guard fsetxattr(handle.fileDescriptor, tag, id, id.count, 0, XATTR_CREATE) == 0 else {
+            let id = Array(file.sha.utf8)
+            guard fsetxattr(handle.fileDescriptor, Self.partialTag, id, id.count, 0, XATTR_CREATE) == 0 else {
                 let error = ioError()
                 _ = unlinkat(fd, file.partial, 0)
                 throw error
             }
         } else {
-            var bytes = [UInt8](repeating: 0, count: id.count)
-            guard fgetxattr(handle.fileDescriptor, tag, &bytes, bytes.count, 0, 0) == id.count, bytes == id
-            else { throw Failure.unsafe }
+            try checkPartial(handle, file: file)
         }
         return handle
     }
 
-    func count(_ file: ModelDownload.File) throws -> Int64 {
+    func count(_ file: ModelDownload.File, checkOrigin: Bool = false) throws -> Int64 {
         if let length = try size(file.leaf) {
             guard length == file.size else { throw Failure.conflict(file.name) }
             return length
@@ -367,14 +645,29 @@ private final class Directory: Sendable {
             return final
         }
         guard length <= file.size else { throw Failure.unsafe }
+        if checkOrigin {
+            // Read only. Never adopt an unmarked .part or follow a symlink.
+            do {
+                let handle = try openFile(file.partial)
+                defer { try? handle.close() }
+                try checkPartial(handle, file: file)
+            } catch let error as POSIXError where error.code == .ENOENT {
+                guard let final = try size(file.leaf) else { return 0 }
+                guard final == file.size else { throw Failure.conflict(file.name) }
+                return final
+            }
+        }
         return length
     }
 
-    func commit(_ from: String, as to: String, handle: FileHandle) throws {
+    func owns(_ name: String, handle: FileHandle) -> Bool {
         var a = stat(), b = stat()
-        guard fstat(handle.fileDescriptor, &a) == 0, a.st_nlink == 1,
-              fstatat(fd, from, &b, AT_SYMLINK_NOFOLLOW) == 0, a.st_ino == b.st_ino, a.st_dev == b.st_dev
-        else { throw Failure.unsafe }
+        return fstat(handle.fileDescriptor, &a) == 0 && a.st_nlink == 1 &&
+            fstatat(fd, name, &b, AT_SYMLINK_NOFOLLOW) == 0 && a.st_ino == b.st_ino && a.st_dev == b.st_dev
+    }
+
+    func commit(_ from: String, as to: String, handle: FileHandle) throws {
+        guard owns(from, handle: handle) else { throw Failure.unsafe }
         guard renameatx_np(fd, from, fd, to, UInt32(RENAME_EXCL)) == 0 else { throw ioError() }
     }
 

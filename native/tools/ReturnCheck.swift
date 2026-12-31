@@ -1,4 +1,4 @@
-// swiftc -O native/{Deck,Direction,FavoriteLibrary,FlashPrompt,FlashShelf,ListeningMemory,MusicPreview,MusicTraits,SunoSession,SunoFiles,RecentLibrary,SunoAuth,SunoClient,FlashClient,GeneratorStore,ModelDownload,LocalModels,StepAssets,ACERuntime,tools/ReturnCheck}.swift -o /tmp/ReturnCheck
+// swiftc -O native/{ACEControls,Deck,FlashPlayback,Direction,FavoriteLibrary,FlashPrompt,FlashShelf,ListeningMemory,MusicPreview,MusicTraits,SunoSession,SunoFiles,RecentLibrary,SunoAuth,SunoClient,FlashClient,GeneratorStore,ModelDownload,LocalModels,StepAssets,ACERuntime,tools/ReturnCheck}.swift -o /tmp/ReturnCheck
 import Foundation
 
 @main @MainActor struct ReturnCheck {
@@ -102,9 +102,29 @@ import Foundation
             deck.update(Direction())
             try check(!deck.isFollowing)
 
+            // A temporary turn and its follow-ups survive forgetting a
+            // different instruction, including a checkbox-only first turn.
+            deck.update(deck.direction.applying(note)!, note: note)
+            let oldID = store.memory.notes[0].id
+            var short = deck.direction.applying("舒缓一点")!
+            short.sessionOnly = true
+            deck.update(short, note: "舒缓一点")
+            deck.update(deck.direction.applying("轻快一点")!, note: "轻快一点")
+            try check(store.memory.notes.count == 1 && deck.direction.sessionOnly)
+            store.memory.forget(oldID)
+            try check(deck.direction == Direction(feel: .brisk, sessionOnly: true) && store.memory.notes.isEmpty)
+            let stated = "记住我喜欢钢琴"
+            deck.update(deck.direction.applying(stated)!, note: stated)
+            try check(deck.direction == Direction(piano: .more) && store.memory.notes.count == 1)
+            store.memory.forget(store.memory.notes[0].id)
+            try check(deck.direction == Direction())
+
             store.memory.setEnabled(false)
             try check(deck.history.isEmpty && deck.favorites.count == 1)
+            deck.update(deck.direction.applying(note)!, note: note)
             store.memory.setEnabled(true)
+            try check(deck.direction.sessionOnly && store.memory.notes.isEmpty)
+            deck.update(Direction())
             // The order changed on replay. A restored row must still refer to its own recording.
             try check(deck.history.map(\.title) == ["雨声", "晴天"])
             try check(deck.history.filter(deck.isCurrent).map(\.title) == ["雨声"])

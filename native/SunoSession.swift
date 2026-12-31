@@ -222,8 +222,23 @@ import Combine
         }
     }
 
+    // Discard the unused authorization and leave the local queue intact.
+    // A later switch must be confirmed again, including a one-song edit.
+    func rejectLocalHumming() {
+        guard active else { return }
+        stop()
+        issue = "无词哼唱仅在本地试用。请先改成有词演唱或纯音乐，再确认生成。"
+        progress = "未提交哼唱请求"
+    }
+
     func render(_ piece: Piece) async throws -> [SunoClip] {
         guard let batchID, canGenerate else { throw CancellationError() }
+        // A previously selected local experiment is not an authorization
+        // to spend a request on placeholder syllables after switching.
+        guard !piece.effectiveDirection.isHumming else {
+            rejectLocalHumming()
+            throw CancellationError()
+        }
         let job = UUID()
         currentJob = job
         progress = "连接 Suno"
@@ -231,7 +246,7 @@ import Combine
         do {
             let api = try await client()
             guard self.batchID == batchID, currentJob == job, remaining > 0 else { throw CancellationError() }
-            let prompt = piece.flashPrompt()
+            let prompt = piece.flashPrompt(localVocalPlan: false)
             // Reserve the attempt before sending. A disconnected request might have been billed.
             remaining -= 1
             let clips = try await api.generate(style: prompt.caption, lyrics: prompt.lyrics, title: piece.title,
